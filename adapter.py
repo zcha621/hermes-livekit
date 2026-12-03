@@ -2809,8 +2809,6 @@ class LiveKitAdapter(BasePlatformAdapter):
 
             # Start silence detection loop
             self._silence_task = asyncio.create_task(self._check_silence_loop())
-            await self._stop_map_watch()
-            self._map_watch_task = asyncio.create_task(self._watch_map_recommendations())
             await self._set_agent_state("idle", force=True)
 
             self._mark_connected()
@@ -2831,6 +2829,9 @@ class LiveKitAdapter(BasePlatformAdapter):
                     and not (self.config.extra or {}).get("agent_name"):
                 asyncio.create_task(self._resolve_agent_name())
 
+            # Bind the room's personal profile before any queued pin can open a turn.
+            await self._stop_map_watch()
+            self._map_watch_task = asyncio.create_task(self._watch_map_recommendations())
             return True
         except Exception as e:
             logger.error("[%s] Failed to connect to '%s': %s", self.name, self._room_name, e)
