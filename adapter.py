@@ -1983,14 +1983,36 @@ class LiveKitAdapter(BasePlatformAdapter):
                 pass
         return result
 
+    def set_message_handler(self, handler):
+        async def dispatch(event):
+            # A saved pin is a notification, not a request for model/tool work.
+            if getattr(event, "_livekit_map_reminder", False):
+                return event._map_reminder_text
+            return await handler(event)
+        super().set_message_handler(dispatch)
+
     def _map_recommendation_recipient(self):
         if not self._room:
             return None
         candidates = [p.identity for p in self._room.remote_participants.values()
-                      if _is_human_participant(p) and self._can_bring_agent(p.identity)]
+                      if _is_human_participant(p) and self._can_bring_agent(p.identity)
+                      and self._participant_connection_metadata(p.identity).get("mira_room_owner") == "true"]
         candidates.sort(key=lambda identity: (
-            self._participant_connection_metadata(identity).get("mira_room_owner") != "true", identity))
+            not self._participant_connection_metadata(identity).get("aware_device_id"), identity))
         return candidates[0] if candidates else None
+
+    def _map_reminder_tags(self, state, identity):
+        owner = self._participant_connection_metadata(identity).get("mira_conversation_id")
+        names = {}
+        for participant in self._room.remote_participants.values():
+            binding = self._participant_connection_metadata(participant.identity)
+            author = binding.get("mira_conversation_id")
+            if author and getattr(participant, "name", ""):
+                names[author] = participant.name
+        # Filter before batching so the owner's own pins cannot hide a friend's.
+        return [{**tag, "author_name": names.get(str(tag.get("author_participant_id")), tag.get("author_name", ""))}
+                for tag in state.get("tags", [])
+                if not owner or str(tag.get("author_participant_id")) != owner]
 
     def _map_recommendation_safe(self):
         supervisor = getattr(self, "_room_supervisor", None)
@@ -2004,9 +2026,9 @@ class LiveKitAdapter(BasePlatformAdapter):
 
     async def _check_map_recommendations(self):
         try:
-            from .map_recommendations import pending_tags, recommendation_prompt
+            from .map_recommendations import pending_tags, map_reminder
         except ImportError:
-            from map_recommendations import pending_tags, recommendation_prompt
+            from map_recommendations import pending_tags, map_reminder
         if not self._map_recommendation_safe() or not self._map_recommendation_recipient():
             return
         epoch = self._session_epoch
@@ -2015,18 +2037,22 @@ class LiveKitAdapter(BasePlatformAdapter):
             return
         entries = await asyncio.to_thread(self._queued_map_tags, state["session_id"])
         queued = self._queued_tag_ids(entries, state["session_id"])
-        tags = pending_tags(state, self._announced_place_tag_ids, queued, self._map_watch_started_at)
         identity = self._map_recommendation_recipient()
+        if not identity or epoch != self._session_epoch:
+            return
+        reminder_state = {**state, "tags": self._map_reminder_tags(state, identity)}
+        tags = pending_tags(reminder_state, self._announced_place_tag_ids, queued, self._map_watch_started_at)
         if not tags or not identity or epoch != self._session_epoch or not self._map_recommendation_safe():
             return
         source = self.build_source(chat_id=self._source_chat_id(identity), chat_name=self._room_name,
                                    chat_type="group", user_id=identity,
                                    user_name=self._participant_display_name(identity))
-        event = MessageEvent(text="Recommend an itinerary adjustment for the newly tagged map location.",
+        event = MessageEvent(text="Notify the owner about a new shared-map tag.",
                              message_type=MessageType.TEXT, source=source,
                              message_id=uuid.uuid4().hex[:12], timestamp=datetime.now(tz=timezone.utc))
-        event.channel_prompt = (recommendation_prompt(state, tags) + "\n\n"
-                                + self._shared_map_context(state) + self._mcp_identifier_context(identity))
+        event.channel_prompt = self._shared_map_context(state)
+        event._livekit_map_reminder = True
+        event._map_reminder_text = map_reminder(tags)
         event._livekit_invocation_checked = True
         event._livekit_map_recommendation = True
         event._livekit_text_only = False
@@ -2040,7 +2066,7 @@ class LiveKitAdapter(BasePlatformAdapter):
         event._map_generation = generation
         self._active_speaker_identity = identity
         self._active_speaker_name = "Shared map"
-        self._active_topic = "New place recommendation"
+        self._active_topic = "New map tag"
         try:
             await self.handle_message(event)
             if getattr(event, "_gateway_accepted", None) is False:
@@ -2385,10 +2411,11 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._cancel_turn_ack_timer()
         self._event_loop = asyncio.get_running_loop()
         self._tool_ack_generation += 1
-        self._tool_ack_pending = self._ack_enabled
+        self._tool_ack_pending = (self._ack_enabled
+                                  and not getattr(active_turn.get(), "_livekit_map_reminder", False))
         self._conversation_update_seen = False
         self._tool_ack_session_id = ""
-        if self._ack_enabled:
+        if self._tool_ack_pending:
             self._turn_ack_timer = asyncio.create_task(
                 self._acknowledge_slow_turn(self._tool_ack_generation))
 
