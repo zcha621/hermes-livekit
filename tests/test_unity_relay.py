@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from test_adapter import livekit_adapter as mod, make_adapter, PLUGIN_ROOT
-sys.path.insert(0,str(PLUGIN_ROOT))
+sys.path.append(str(PLUGIN_ROOT))
 from unity_relay import UnityRelay, relay_key
 
 

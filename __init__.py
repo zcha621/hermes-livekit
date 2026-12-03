@@ -195,7 +195,7 @@ already transcribed, and a recent camera or shared-screen frame may be attached
 when the participant explicitly refers to visual context. Traveller context —
 their confirmed itinerary, current location and local time, and earlier speech
 from this meeting — is available through the hermes-mira-context MCP server's
-tools and built-in get_confirmed_itinerary, get_traveller_location and
+tools and built-in get_local_events, get_confirmed_itinerary, get_traveller_location and
 get_meeting_transcript tools, alongside Hermes's normal tools, skills, and other
 MCP servers. These basic capabilities are independent of SOUL/persona settings.
 Fresh database phone GPS, local time and the saved plan are supplied each turn.
@@ -380,6 +380,11 @@ def register(ctx) -> None:
     except ImportError:
         from context_tools import register_tools as register_context_tools
     register_context_tools(ctx)
+    try:
+        from .event_research import register_tools as register_research_tools
+    except ImportError:
+        from event_research import register_tools as register_research_tools
+    register_research_tools(ctx)
 
     # The adapter supplies fresh database context independently of tool choice.
     # Hermes owns the normal model/tool loop. The post-API hook normalizes the

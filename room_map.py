@@ -11,6 +11,14 @@ from pathlib import Path
 
 
 def fetch_room_map(room_name: str) -> dict | None:
+    return _fetch_room_state(room_name)
+
+
+def fetch_room_discovery(room_name: str) -> dict | None:
+    return _fetch_room_state(room_name, discovery=True)
+
+
+def _fetch_room_state(room_name: str, *, discovery: bool = False) -> dict | None:
     import httpx
     from sqlalchemy import select
     try:
@@ -45,9 +53,10 @@ def fetch_room_map(room_name: str) -> dict | None:
         }, Path(key_path).read_bytes(), algorithm="EdDSA", headers={"typ": "at+jwt", "kid": key_id})
         headers["Authorization"] = f"Bearer {token}"
     base = _getenv("MIRA_BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
+    endpoint = "agent-discovery" if discovery else "map-state"
     response = httpx.get(
-        f"{base}/api/v1/sessions/{row.session_id}/map-state",
-        params={"participant_id": row.participant_id, "include_track": "false"}, headers=headers, timeout=3.0,
+        f"{base}/api/v1/sessions/{row.session_id}/{endpoint}",
+        params={} if discovery else {"participant_id": row.participant_id, "include_track": "false"}, headers=headers, timeout=3.0,
     )
     response.raise_for_status()
     return response.json()

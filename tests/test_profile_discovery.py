@@ -45,6 +45,7 @@ try:
         try:
             discover_plugins()
             assert 'add_confirmed_place_to_itinerary' in resolve_toolset('hermes-livekit')
+            assert 'search_event_sources' in resolve_toolset('mira-event-research')
             entry=registry.get_entry('add_confirmed_place_to_itinerary')
             assert entry is not None
             module=importlib.import_module(entry.handler.__module__)
@@ -95,6 +96,6 @@ print('Actual profile discovery and room-bound read/write dispatch passed')
         with tempfile.TemporaryDirectory(prefix="mira-profile-discovery-") as home:
             result = subprocess.run([sys.executable, "-c", script, str(plugin)],
                 env={**os.environ, "HERMES_HOME": home, "HERMES_PROFILE": "default",
-                     "PYTHONPATH": str(plugin) + os.pathsep + os.environ.get("PYTHONPATH", "")},
+                     "PYTHONPATH": os.environ.get("PYTHONPATH", "") + os.pathsep + str(plugin)},
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

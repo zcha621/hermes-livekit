@@ -636,10 +636,137 @@ including daylight saving. The browser map viewport is never a location source.
 A missing or withdrawn phone share stays unavailable; delayed AWARE batches do
 not replace it. A stale fix and its timezone describe only the last-known place.
 
-Native `get_traveller_location`, `get_confirmed_itinerary` and
+Native `get_local_events`, `get_traveller_location`, `get_confirmed_itinerary` and
 `get_meeting_transcript` tools can refresh/expand the context. They take no room,
 account or device identifiers: the gateway binds them to the active room for the
-entire model/tool loop, including concurrent meetings. Transcript `limit` is
-bounded to 500. The profile reconciler enables the plugin toolset for every
+entire model/tool loop, including concurrent meetings. Expanded reads are capped
+at 12,000 UTF-8 bytes with `offset`, `limit` and snapshot-checked continuation.
+Transcript recall covers the latest 500 persisted utterances. The profile reconciler enables the plugin toolset for every
 profile, including profiles with a blank or edited SOUL. The MCP location tool
 also accepts `room_name` to use the same consent-aware phone snapshot.
+
+
+The meeting evidence builder also includes current connected people, even when
+silent. Historical speakers are not represented as still present. Its byte
+budgets cover transcript attribution and JSON serialization; long transcripts
+retain labeled older excerpts plus recent speech. Oversized itinerary items
+and tags are omitted whole with an explicit marker. Original source rows remain persisted; scoped tools explicitly report rows
+too large to fit rather than presenting truncated facts; a compacted excerpt is never a confirmed fact.
+
+`owner_location` is independently resolved by the backend from the registered
+room owner's account. `latest_location` continues to describe the room's
+freshest shared phone, which can belong to a companion. A missing owner's fix
+must never be filled from that companion or an earlier conversation summary.
+Both fields preserve measurement time, staleness and GPS-derived local time.
+
+
+Daily event research can run through Hermes cron while the Tourism backend owns
+eligibility, consent, geocoding, daily leases and result storage. Set backend
+`MIRA_EVENT_DISCOVERY_EXECUTOR=hermes` to select this path. The deterministic
+backend worker remains an alternative (`backend`); it returns without searching
+when Hermes is selected. The owner-only web/Android cue stays silent until expanded. `Ask agent`
+passes only a suggestion ID; the plugin reloads current server evidence and
+responds in text without TTS. See the repository architecture document
+`docs/architecture/10-agentic-context-awareness.md` for configuration and rollout.
+Managed conversation defaults enable automatic Hermes compression at 50% of the
+configured model window, with deterministic fallback if summary generation
+fails. Live evidence always supersedes stale memories for mutable facts.
+
+
+Authorized turns now receive bounded fresh screen/camera context even without
+visual keywords, unless media was explicitly selected. At most two automatic
+frames are attached, each capped at 1600 pixels on the longest edge. Samples are
+rechecked for age after context reads. To retain visual-keyword-only behavior,
+set `platforms.livekit.extra.vision.context_on_invoke: false`; the existing
+`vision.auto_attach: false` disables automatic attachment entirely.
+
+
+### Hermes cron event research
+
+Install the updated plugin and configure the Hermes profile with `TAVILY_API_KEY`
+in its secret `.env`, `web.search_backend: tavily`, `web.extract_backend: tavily`,
+and the `web-tavily` plugin enabled. The backend retains the geocoder credential;
+Hermes never needs raw GPS in its web queries. The host profile needs its existing
+`MIRA_DATABASE_URL`, `MIRA_BACKEND_URL`, Ed25519 worker signing-key path/key ID and
+matching backend issuer/audience. Signing keys stay out of model-visible files.
+
+Run with the Hermes interpreter, from the installed plugin directory:
+
+```text
+python configure_event_cron.py --home <existing-host-Hermes-home>
+```
+
+This creates/updates one paused job. After migration 14, authenticated backend
+connectivity, provider checks and a model-run check pass, use the same command
+with `--enable`. The backend must have `MIRA_EVENT_DISCOVERY_ENABLED=true` and
+`MIRA_EVENT_DISCOVERY_EXECUTOR=hermes`. Keep the Hermes gateway running. Do not
+also enable the Linux/Windows discovery scheduler for this execution path.
+
+The one-minute cron preflight asks the backend to claim one eligible owner/day.
+It checks the phone's current timezone and local hour, so it does not rely on a
+fixed host timezone or newer per-job-timezone support. No eligible owner means
+`wakeAgent:false` and no model call. An interrupted run resumes its current
+journal; an expired ten-minute lease can be reclaimed by the backend. Candidate
+scans have a cursor, a 50-session limit and a 20-second soft deadline (an in-flight
+backend request can take longer). This deployment processes one research task
+at a time; large fleets need partitioned host ownership/queues.
+
+The job exposes only four research tools. They wrap Hermes native search and
+unprocessed page extraction, cap each at three calls per task, and persist call
+counters before requests. All permitted localities must be searched successfully
+before publishing. The model chooses at most eight observed source IDs; the
+trusted wrapper submits original titles, URLs and excerpts, never model-created
+source prose. Each call rechecks consent/location through the backend. Page
+inspection can guide ranking, but published sources remain explicitly unverified
+leads: no machine-guaranteed event dates or availability are claimed.
+
+`deliver: local` and `[SILENT]` keep cron output out of live chat and TTS. Results
+enter the existing quiet cue only through the scoped backend completion route.
+The backend accepts `discovery:write` only from a session-bound context worker,
+checks lease/owner/day/itinerary/location again, and rejects stale completions.
+Do not place this host-wide dispatcher in each traveller's profile.
+
+
+### Runtime compatibility and packaging
+
+Windows setup and the Linux deployment use `runtime-files.txt` as their shared
+plugin package manifest. Both check `check_runtime.py` before changing the host
+configuration. The check requires actual profile/secret isolation and cron APIs;
+it does not infer compatibility from a version label or weaken isolation when an
+API is missing. Run it with the target interpreter and `--runtime-root` before
+scheduling an upgrade. The profile used for this read-only probe is disposable.
+
+The cron preflight loads research code as a package, so the plugin's `tools.py`
+cannot shadow Hermes's own tools package. Deferred platform discovery registers
+the research toolset as well as meeting tools. Internal background completions
+retain the originating reply modality without starting a user-turn acknowledgement.
+
+
+## Private agent interactions
+
+The default is private to the bound owner account. `interaction_privacy.py`
+resolves authenticated owner identities and scopes sharing to the current room
+occupancy and turn generation. Reply data/events use destination identities;
+empty owner resolution drops private data instead of broadcasting. Media
+permissions deny non-owners before initial publication. With a Unity renderer,
+signed `privacy` relay packets set equivalent audio/video permissions before
+playback. Native transcripts and public state attributes do not expose private
+agent interactions. Public human conversation can still be persisted as context.
+
+Only the owner may send `client:control / interaction-privacy` with a boolean
+`shared`. Collaborator authorization alone is insufficient. Sharing is not
+retroactive: private holds capture their permission generation before STT, typed
+turns before invocation, and background completions lacking the originating
+permission ticket remain private. Private mode requires explicit Hold to talk or
+typed agent messages; public-microphone wake phrases are disabled in that mode.
+
+Private holds send `private_audio:true` in `push-to-talk-start`, then bounded
+`client:private-audio` packets containing the matching `request_id`, `sample_rate`
+48000, and base64 mono s16le PCM. They use a destination-addressed control channel,
+never room audio publication. The server validates owner/control permission,
+request binding, format and a 60-second byte cap. Public mic teardown does not
+clear a private hold. The clients must be updated together with this plugin and
+the Unity appearance service; they require privacy protocol version 1.
+
+The earlier text-chat note about replies being visible to the whole room is
+superseded by this default. Sharing is an explicit owner choice for new replies.

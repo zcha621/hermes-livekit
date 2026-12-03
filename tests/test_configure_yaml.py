@@ -50,8 +50,12 @@ class ConfigureYamlTests(unittest.TestCase):
             config = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.assertEqual(config["agent"]["system_prompt"], "Keep this prompt.")
             extra = config["platforms"]["livekit"]["extra"]
-            self.assertEqual(extra["acknowledgements"], {"enabled": True})
+            self.assertEqual(extra["acknowledgements"], {"enabled": False})
             self.assertEqual(config["display"]["busy_input_mode"], "steer")
+            self.assertTrue(config["compression"]["enabled"])
+            self.assertEqual(config["compression"]["threshold"], .50)
+            self.assertFalse(config["compression"]["abort_on_summary_failure"])
+            self.assertFalse(config["compression"]["codex_gpt55_autoraise"])
             surface = config["display"]["platforms"]["livekit"]
             self.assertTrue(surface["interim_assistant_messages"])
             self.assertTrue(surface["long_running_notifications"])

@@ -238,6 +238,18 @@ if (-not (Test-Path -LiteralPath $pythonExe) -or -not (Test-Path -LiteralPath $h
     throw "Hermes Python/CLI was not found under '$HermesHome\hermes-agent\venv\Scripts'."
 }
 
+# Check the selected runtime before reading/writing live configuration or plugin files.
+& $pythonExe (Join-Path $sourcePlugin "check_runtime.py") --runtime-root (Join-Path $HermesHome "hermes-agent")
+if ($LASTEXITCODE -ne 0) {
+    throw "Installed Hermes lacks required profile-isolation/cron APIs. Validate a compatible runtime before setup."
+}
+$runtimeFiles = @(Get-Content -LiteralPath (Join-Path $sourcePlugin "runtime-files.txt") | Where-Object { $_.Trim() })
+foreach ($runtimeFile in $runtimeFiles) {
+    if ($runtimeFile -notmatch '^[A-Za-z0-9_.-]+$' -or $runtimeFile -in @(".", "..")) {
+        throw "Invalid runtime manifest entry."
+    }
+}
+
 $existingEnv = Get-DotEnvValues $envPath
 $allowAllUsersValue = "false"
 if ($PSBoundParameters.ContainsKey("AllowAllUsers")) {
@@ -419,7 +431,7 @@ try {
 
     New-Item -ItemType Directory -Path $pluginsDir -Force | Out-Null
     if ($sourcePlugin -ne $targetPlugin) {
-        foreach ($runtimeFile in @("adapter.py", "unity_relay.py", "__init__.py", "itinerary_tools.py", "transcript_store.py", "configure_yaml.py", "context_tools.py", "room_map.py", "map_recommendations.py", "service_access.py", "runtime_context.py", "plugin.yaml", "LICENSE")) {
+        foreach ($runtimeFile in $runtimeFiles) {
             $runtimeSource = Join-Path $sourcePlugin $runtimeFile
             if (-not (Test-Path -LiteralPath $runtimeSource -PathType Leaf)) {
                 throw "Required plugin runtime file is missing: $runtimeSource"
@@ -439,7 +451,7 @@ try {
             Remove-Item -LiteralPath $targetPlugin -Recurse -Force
         }
         New-Item -ItemType Directory -Path $targetPlugin -Force | Out-Null
-        foreach ($runtimeFile in @("adapter.py", "unity_relay.py", "__init__.py", "itinerary_tools.py", "transcript_store.py", "configure_yaml.py", "context_tools.py", "room_map.py", "map_recommendations.py", "service_access.py", "runtime_context.py", "plugin.yaml", "LICENSE")) {
+        foreach ($runtimeFile in $runtimeFiles) {
             $runtimeSource = Join-Path $sourcePlugin $runtimeFile
             Copy-Item -LiteralPath $runtimeSource -Destination (Join-Path $targetPlugin $runtimeFile) -Force
         }

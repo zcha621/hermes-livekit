@@ -10,13 +10,14 @@ from test_adapter import livekit_adapter as mod, make_adapter
 
 class TextChatTests(IsolatedAsyncioTestCase):
     def setUp(self):
-        self.adapter = make_adapter()
+        self.adapter = make_adapter(private=True)
         self.addCleanup(mod.LIVE_ADAPTERS.discard, self.adapter)
         self.publish = AsyncMock()
         self.adapter._room = SimpleNamespace(
+            metadata=json.dumps({'agent_owner_account_id':'owner-account'}),
             remote_participants={
-                'owner': SimpleNamespace(name='Owner', metadata=json.dumps({'can_bring_agent': 'true'})),
-                'guest': SimpleNamespace(name='Guest', metadata=json.dumps({'can_bring_agent': 'false'})),
+                'owner': SimpleNamespace(identity='owner', name='Owner', metadata=json.dumps({'can_bring_agent': 'true','mira_account_id':'owner-account'})),
+                'guest': SimpleNamespace(identity='guest', name='Guest', metadata=json.dumps({'can_bring_agent': 'false','mira_account_id':'guest-account'})),
             },
             local_participant=SimpleNamespace(publish_data=self.publish, set_attributes=AsyncMock()),
         )
@@ -104,3 +105,32 @@ class TextChatTests(IsolatedAsyncioTestCase):
             await self.adapter._process_message_background(event(False), 'next-voice')
         self.assertCountEqual(observed, [('text', False), ('voice', True), ('failed-text', False), ('next-voice', True)])
         self.assertFalse(mod._text_only_turn.get())
+
+
+class EventSuggestionTests(IsolatedAsyncioTestCase):
+    async def test_click_fetches_server_evidence_and_rejects_expired_id(self):
+        from test_adapter import authorize_unflagged_participants
+        adapter = authorize_unflagged_participants(make_adapter(private=True))
+        self.addCleanup(mod.LIVE_ADAPTERS.discard, adapter)
+        adapter._fetch_room_transcript = lambda *args: []
+        adapter._shared_map_context = lambda: ""
+        adapter._drain_place_tag_nudges = lambda: ""
+        suggestion = {"status": "ready", "suggestion_id": "a" * 32, "sources": [
+            {"title": "Server result", "url": "https://organiser.example/event", "verification": "search_lead"}]}
+        with patch('room_map.fetch_room_discovery', return_value=suggestion), \
+                patch.object(adapter, 'handle_message', AsyncMock()) as dispatch:
+            await adapter._handle_client_message({
+                'text': 'Tell me about these events', 'discovery_id': 'a' * 32,
+                'sources': [{'title': 'Invented client result'}],
+            }, 'owner')
+            event = dispatch.await_args.args[0]
+            self.assertTrue(event._livekit_text_only)
+            self.assertIn('https://organiser.example/event', event.channel_prompt)
+            self.assertNotIn('Invented client result', event.channel_prompt)
+            self.assertIn('Search date is not an event date', event.channel_prompt)
+            await adapter._handle_client_message({
+                'text': 'Tell me about these events', 'discovery_id': 'b' * 32,
+            }, 'owner')
+            prompt = dispatch.await_args.args[0].channel_prompt
+            self.assertIn('no longer available', prompt)
+            self.assertNotIn('https://organiser.example/event', prompt)

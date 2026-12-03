@@ -360,8 +360,16 @@ def apply_conversation_defaults(config: dict) -> None:
         if not isinstance(value, dict):
             raise ValueError(f"Hermes {key} config must be a YAML mapping")
         return value
+    # Keep headroom for tool schemas, bounded live evidence and vision input.
+    # Failed generated summaries use Hermes' deterministic source-based fallback.
+    mapping(config, "compression").update({
+        "enabled": True,
+        "threshold": 0.50,
+        "abort_on_summary_failure": False,
+        "codex_gpt55_autoraise": False,
+    })
     livekit = mapping(mapping(config, "platforms"), "livekit")
-    mapping(mapping(livekit, "extra"), "acknowledgements")["enabled"] = True
+    mapping(mapping(livekit, "extra"), "acknowledgements")["enabled"] = False
     display = mapping(config, "display")
     display["busy_input_mode"] = "steer"
     # Complete commentary works for text and voice; token fragments cannot be

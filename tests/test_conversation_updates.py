@@ -12,7 +12,7 @@ from test_adapter import livekit_adapter as mod, make_adapter
 
 class ConversationUpdateTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.worker = make_adapter()
+        self.worker = make_adapter({"acknowledgements": {"enabled": True}})
         self.addCleanup(mod.LIVE_ADAPTERS.discard, self.worker)
         self.worker._running = True
         self.publish = AsyncMock()
@@ -22,6 +22,21 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
         self.worker._activate_invoked_turn('MiRA')
         self.worker._arm_tool_acknowledgement()
         self.addCleanup(self.worker._cancel_turn_ack_timer)
+
+    async def test_disabled_acknowledgements_never_publish_or_speak(self):
+        self.worker._ack_enabled = False
+        self.worker._arm_tool_acknowledgement()
+        self.assertFalse(self.worker.schedule_tool_acknowledgement())
+        self.assertIsNone(self.worker._turn_ack_timer)
+        self.worker._audio_source = object()
+        metadata = {"_interim_send": True, "tool_acknowledgement": True}
+        with patch.object(self.worker, '_speak_conversation_update', AsyncMock()) as speak:
+            await self.worker._play_tool_acknowledgement(self.worker._tool_ack_generation)
+            await self.worker.send('test-room', 'One moment.', metadata=metadata)
+            await self.worker.send_voice('test-room', '/unused.wav', caption='One moment.', metadata=metadata)
+            self.publish.assert_not_awaited()
+            self.worker._record_agent_transcript.assert_not_awaited()
+            speak.assert_not_awaited()
 
     async def test_typed_progress_arrives_before_blocked_tool_finishes_then_final(self):
         release = asyncio.Event()
@@ -84,9 +99,10 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
 
     async def test_final_response_invalidates_late_update_synthesis(self):
         generation = self.worker._tool_ack_generation
+        loop = asyncio.get_running_loop()
         def synthesize(*, text, output_path):
             Path(output_path).write_bytes(b'test')
-            self.worker._finish_tool_acknowledgement_turn()
+            loop.call_soon_threadsafe(self.worker._finish_tool_acknowledgement_turn)
             return json.dumps({'success': True, 'file_path': output_path})
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(mod.tempfile, 'gettempdir', return_value=directory), \
@@ -127,6 +143,7 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
     async def test_native_background_completion_bypasses_wake_word_and_keeps_typed_modality(self):
         from gateway.wake import admit_internal_event
         received = []
+        self.worker._finish_tool_acknowledgement_turn()
         self.worker._reply_modalities['test-room'] = True
         event = mod.MessageEvent(text='Background task completed: museum opens at nine.',
             message_type=mod.MessageType.TEXT,
@@ -138,11 +155,13 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
             return 'The museum opens at nine.'
         self.worker.set_message_handler(handler)
         with patch.object(self.worker, '_prepare_invoked_event', AsyncMock()) as wake_gate, \
-                patch.object(self.worker, '_speak_conversation_update', AsyncMock()) as speak:
+                patch.object(self.worker, '_speak_conversation_update', AsyncMock()) as speak, \
+                patch.object(self.worker, '_arm_tool_acknowledgement') as arm_ack:
             await admit_internal_event(self.worker, event)
             await asyncio.gather(*list(self.worker._background_tasks))
             wake_gate.assert_not_awaited()
             speak.assert_not_awaited()
+            arm_ack.assert_not_called()
         self.assertEqual(received, [event])
         self.assertTrue(event._gateway_accepted)
         self.assertEqual([c.args[0] for c in self.publish.call_args_list if c.kwargs.get('topic') == 'hermes-chat'], [b'The museum opens at nine.'])
@@ -229,10 +248,14 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
             finally:
                 profile.reset(token)
         observed = []
+        delivered = asyncio.Event()
         async def send(*args, **kwargs):
             observed.append(profile.get())
+            delivered.set()
         async def slow_model(*args):
-            await asyncio.sleep(0.04)
+            # Keep the model pending until delivery, instead of assuming the
+            # platform schedules the timer and its child task within 40 ms.
+            await asyncio.wait_for(delivered.wait(), 2)
         self.worker.gateway_runner = SimpleNamespace(_profile_scope_for_source=scope)
         self.worker._ack_delay_seconds = 0.01
         event = SimpleNamespace(source=SimpleNamespace())

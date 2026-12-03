@@ -14,7 +14,7 @@ from gateway.config import PlatformConfig
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT))
+    sys.path.append(str(PLUGIN_ROOT))
 ADAPTER_SPEC = importlib.util.spec_from_file_location(
     "hermes_livekit_adapter_test", PLUGIN_ROOT / "adapter.py"
 )
@@ -39,7 +39,8 @@ class ProfileCredentialTests(unittest.TestCase):
             "LIVEKIT_API_KEY": "profile-key",
             "LIVEKIT_API_SECRET": "profile-secret",
         }
-        with patch.dict(os.environ, {}, clear=True), \
+        profile_home = str(Path(os.environ.get("HERMES_HOME", Path.home())))
+        with patch.dict(os.environ, {"HERMES_HOME": profile_home, "USERPROFILE": str(Path.home())}, clear=True), \
                 patch.object(livekit_adapter, "LIVEKIT_AVAILABLE", True), \
                 patch.object(livekit_adapter, "LIVEKIT_API_AVAILABLE", True):
             token = set_secret_scope(credentials)
@@ -90,7 +91,7 @@ def authorize_unflagged_participants(adapter):
     return adapter
 
 
-def make_adapter(extra=None):
+def make_adapter(extra=None, *, private=False):
     settings = {
         "url": "ws://example.invalid",
         "api_key": "key",
@@ -99,12 +100,14 @@ def make_adapter(extra=None):
         "agent_name": "Hermes",
     }
     settings.update(extra or {})
-    return livekit_adapter.LiveKitAdapter(
-        PlatformConfig(
-            enabled=True,
-            extra=settings,
-        )
-    )
+    adapter = livekit_adapter.LiveKitAdapter(PlatformConfig(enabled=True, extra=settings))
+    if not private:
+        # Existing conversation/voice tests exercise explicitly shared meetings.
+        # Privacy boundary tests opt into the real default with private=True.
+        adapter._privacy.change(True)
+        adapter._output_shared = lambda: adapter._privacy.shared
+        adapter._apply_output_permissions = AsyncMock()
+    return adapter
 
 
 class AdapterTests(unittest.TestCase):
@@ -455,10 +458,11 @@ class AdapterTests(unittest.TestCase):
 
         context = self.adapter._transcript_context()
 
-        self.assertNotIn("[8] Alice (user): utterance-7", context)
+        self.assertIn("Earlier speech excerpts (incomplete):", context)
         self.assertIn("[9] Alice (user): utterance-8", context)
         self.assertIn("utterance-19", context)
-        self.assertEqual(context.count("Alice (user)"), 12)
+        self.assertLessEqual(context.split("Recent speech:", 1)[1].count("Alice (user)"), 12)
+        self.assertLessEqual(len(context.encode("utf-8")), self.adapter._transcript_prompt_max_chars)
 
     def test_latest_video_frame_prefers_sender_and_writes_unique_snapshot(self):
         now = time.monotonic()
@@ -536,7 +540,7 @@ class AdapterTests(unittest.TestCase):
     def test_voice_defaults_prioritize_low_latency(self):
         self.assertEqual(self.adapter._silence_threshold_seconds, 0.7)
         self.assertEqual(self.adapter._min_speech_duration_seconds, 0.3)
-        self.assertTrue(self.adapter._ack_enabled)
+        self.assertFalse(self.adapter._ack_enabled)
         self.assertEqual(
             self.adapter._ack_phrases,
             livekit_adapter.DEFAULT_ACK_PHRASES,
@@ -1107,7 +1111,7 @@ class AsyncAdapterTests(unittest.IsolatedAsyncioTestCase):
                 },
                 "alice",
             )
-            self.adapter._audio_buffers["alice"] = bytearray(bytes_per_second)
+            self.adapter._audio_buffers["alice"] = bytearray(b"\xe8\x03\x18\xfc" * (bytes_per_second // 4))
             await self.adapter._handle_client_control(
                 {"action": "push-to-talk-end", "request_id": "press-123"},
                 "alice",
@@ -1121,6 +1125,31 @@ class AsyncAdapterTests(unittest.IsolatedAsyncioTestCase):
             process.await_args.kwargs["invocation_keyterm"], "@Agent"
         )
         self.assertNotIn("alice", self.adapter._push_to_talk_sessions)
+
+    async def test_push_to_talk_rejects_silence_noise_and_clicks_but_keeps_short_speech(self):
+        rate = livekit_adapter.SAMPLE_RATE * livekit_adapter.NUM_CHANNELS
+        silence = bytes(rate * 2)
+        quiet = b"\x05\x00\xfb\xff" * (rate // 2)
+        click = b"\xff\x7f" * int(rate * .02) + silence
+        short_speech = (silence + b"\xe8\x03\x18\xfc" * int(rate * .09) + silence)
+        for clip, accepted in [(silence, False), (quiet, False), (click, False), (short_speech, True)]:
+            with self.subTest(accepted=accepted, clip_length=len(clip)):
+                self.adapter._push_to_talk_sessions["alice"] = "press"
+                self.adapter._audio_buffers["alice"] = bytearray(clip)
+                with (
+                    patch.object(self.adapter, "_publish_agent_event", AsyncMock()) as published,
+                    patch.object(self.adapter, "_finish_listening_state", AsyncMock()),
+                    patch.object(self.adapter, "_process_voice_input", AsyncMock()) as process,
+                    patch.object(livekit_adapter, "PUSH_TO_TALK_RELEASE_GRACE_SECONDS", 0),
+                ):
+                    await self.adapter._handle_push_to_talk_end({"request_id": "press"}, "alice")
+                    await asyncio.sleep(0)
+                self.assertEqual(process.await_count, int(accepted))
+                ended = published.await_args_list[-1].args
+                self.assertEqual(ended[0], "agent:push-to-talk-ended")
+                self.assertEqual(ended[1]["accepted"], accepted)
+                self.assertNotIn("alice", self.adapter._push_to_talk_sessions)
+                self.assertFalse(self.adapter._audio_buffers["alice"])
 
     async def test_push_to_talk_release_cannot_flush_another_participant(self):
         self.adapter._audio_buffers["alice"] = bytearray(64_000)
@@ -1521,6 +1550,7 @@ class AsyncAdapterTests(unittest.IsolatedAsyncioTestCase):
         published.assert_awaited()
 
     async def test_first_tool_acknowledgement_uses_interim_delivery(self):
+        self.adapter._ack_enabled = True
         self.adapter._running = True
         phrase = livekit_adapter.DEFAULT_ACK_PHRASES[0]
         with patch.object(livekit_adapter.random, "choice", return_value=phrase), \

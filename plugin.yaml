@@ -15,6 +15,11 @@ provides_tools:
   - get_confirmed_itinerary
   - get_traveller_location
   - get_meeting_transcript
+  - get_local_events
+  - search_event_sources
+  - inspect_event_source
+  - publish_event_sources
+  - fail_event_research
 
 provides_hooks:
   - post_api_request

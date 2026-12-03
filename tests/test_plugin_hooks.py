@@ -66,9 +66,14 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
                 "save_itinerary_draft",
                 "confirm_itinerary_draft",
                 "add_confirmed_place_to_itinerary",
+                "get_local_events",
                 "get_confirmed_itinerary",
                 "get_traveller_location",
                 "get_meeting_transcript",
+                "search_event_sources",
+                "inspect_event_source",
+                "publish_event_sources",
+                "fail_event_research",
             ],
         )
         import yaml
@@ -198,7 +203,7 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
         import asyncio
         from unittest.mock import AsyncMock
         from test_adapter import make_adapter, livekit_adapter
-        worker = make_adapter()
+        worker = make_adapter({"acknowledgements": {"enabled": True}})
         unrelated = make_adapter()
         worker._running = True
         worker._room = object()

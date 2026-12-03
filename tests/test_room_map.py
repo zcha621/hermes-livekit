@@ -61,3 +61,8 @@ class RoomMapTests(unittest.TestCase):
                     self.assertEqual(claims["session_id"], room_id)
                     self.assertEqual(claims["scope"], "context:read")
                     self.assertEqual(claims["sub"], "python-context-worker")
+
+                    self.assertEqual(room_map.fetch_room_discovery("map-test"), state)
+                    args, kwargs = get.call_args
+                    self.assertIn(f"/sessions/{room_id}/agent-discovery", args[0])
+                    self.assertEqual(kwargs["params"], {})

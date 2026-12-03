@@ -6,6 +6,23 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
 
 class SetupAssetTests(unittest.TestCase):
+    def test_runtime_manifest_ships_every_module_and_its_local_imports(self):
+        import ast
+        files = set((PLUGIN_ROOT / "runtime-files.txt").read_text().splitlines())
+        modules = {path.stem: path for path in PLUGIN_ROOT.glob("*.py")}
+        self.assertTrue({path.name for path in modules.values()} <= files)
+        for name in files:
+            self.assertEqual(Path(name).name, name)
+            self.assertTrue((PLUGIN_ROOT / name).is_file(), name)
+            if name.endswith(".py"):
+                for node in ast.walk(ast.parse((PLUGIN_ROOT / name).read_text(encoding="utf-8"))):
+                    if isinstance(node, ast.ImportFrom) and node.module in modules:
+                        self.assertIn(modules[node.module].name, files)
+
+    def test_setup_checks_runtime_before_touching_live_configuration(self):
+        setup = (PLUGIN_ROOT / "Setup-HermesLiveKit.ps1").read_text(encoding="utf-8-sig")
+        self.assertLess(setup.index('"check_runtime.py"'), setup.index('$existingEnv = Get-DotEnvValues'))
+
     def test_double_click_launcher_runs_full_host_setup(self):
         launcher = (PLUGIN_ROOT / "Setup-HermesLiveKit.cmd").read_text(
             encoding="utf-8"
@@ -84,10 +101,8 @@ class SetupAssetTests(unittest.TestCase):
         self.assertIn("[switch]$ReplaceSoul", setup)
         self.assertIn("Install-MiraSoul", setup)
         self.assertIn('Join-Path $sourcePlugin "skills"', setup)
-        self.assertIn(
-            '"adapter.py", "unity_relay.py", "__init__.py", "itinerary_tools.py", "transcript_store.py"',
-            setup,
-        )
+        self.assertIn('Join-Path $sourcePlugin "runtime-files.txt"', setup)
+        self.assertIn('foreach ($runtimeFile in $runtimeFiles)', setup)
 
         configure = (PLUGIN_ROOT / "configure_yaml.py").read_text(encoding="utf-8")
         self.assertIn('"hermes-livekit",', configure)
