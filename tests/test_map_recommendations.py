@@ -187,6 +187,19 @@ class MapRecommendationTests(IsolatedAsyncioTestCase):
         self.assertTrue(task.cancelled())
         self.assertIsNone(self.worker._map_watch_task)
 
+    async def test_personal_agent_owner_wins_over_room_creator(self):
+        self.worker._room.metadata = json.dumps({"agent_owner_account_id": "owner-account"})
+        self.worker._room.remote_participants["owner"].metadata = json.dumps({
+            "can_bring_agent": "true", "mira_room_owner": "false", "mira_account_id": "owner-account",
+            "mira_conversation_id": "owner-id"})
+        self.worker._room.remote_participants["friend"] = SimpleNamespace(
+            identity="friend", name="Alex", metadata=json.dumps({"can_bring_agent": "true",
+            "mira_room_owner": "true", "mira_account_id": "friend-account"}))
+        await self.worker._check_map_recommendations()
+        self.assertEqual(self.worker.handle_message.call_args.args[0].source.user_id, "owner")
+        del self.worker._room.remote_participants["owner"]
+        self.assertIsNone(self.worker._map_recommendation_recipient())
+
     async def test_reminder_synthesizes_and_plays_voice_without_model(self):
         # Exercise the real background dispatcher, not just play_tts in isolation.
         del self.worker.handle_message

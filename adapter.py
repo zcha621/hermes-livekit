@@ -2000,9 +2000,18 @@ class LiveKitAdapter(BasePlatformAdapter):
     def _map_recommendation_recipient(self):
         if not self._room:
             return None
+        room_metadata = getattr(self._room, "metadata", "") or "{}"
+        try:
+            room = json.loads(room_metadata)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(room, dict):
+            return None
+        personal_owner = room.get("agent_owner_account_id") or room.get("agent_video_owner_identity")
         candidates = [p.identity for p in self._room.remote_participants.values()
                       if _is_human_participant(p) and self._can_bring_agent(p.identity)
-                      and self._participant_connection_metadata(p.identity).get("mira_room_owner") == "true"]
+                      and (_room_has_required_presence(room_metadata, [p]) if personal_owner else
+                           self._participant_connection_metadata(p.identity).get("mira_room_owner") == "true")]
         candidates.sort(key=lambda identity: (
             not self._participant_connection_metadata(identity).get("aware_device_id"), identity))
         return candidates[0] if candidates else None

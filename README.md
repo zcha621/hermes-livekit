@@ -167,7 +167,7 @@ on-site companion's live location and tags places (see
 on-site companion experiences the map by voice only — they can't see it. To
 close that loop, the tourism backend queues a `place_tag_added` nudge and the
 adapter polls the saved map every two seconds. At an idle boundary, it tells
-the room owner, for example: "Alex left a new tag on the map. Would you like
+the personal agent's owner, for example: "Alex left a new tag on the map. Would you like
 to take a look?" The connected author's display name is matched through their
 server-issued participant binding; their stored participant name is the
 fallback if they have disconnected. The owner's own tags are excluded.
