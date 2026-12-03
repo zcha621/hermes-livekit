@@ -187,6 +187,24 @@ class MapRecommendationTests(IsolatedAsyncioTestCase):
         self.assertTrue(task.cancelled())
         self.assertIsNone(self.worker._map_watch_task)
 
+    async def test_reminder_synthesizes_and_plays_voice_without_model(self):
+        # Exercise the real background dispatcher, not just play_tts in isolation.
+        del self.worker.handle_message
+        handler = AsyncMock()
+        self.worker.set_message_handler(handler)
+        self.worker._synthesize_auto_tts = AsyncMock(return_value=(["reminder.wav"], None))
+        async def play(*args, **kwargs):
+            active_turn.get()._map_delivered = True
+            return mod.SendResult(success=True)
+        self.worker.play_tts = AsyncMock(side_effect=play)
+        await self.worker._check_map_recommendations()
+        await asyncio.gather(*list(self.worker._background_tasks))
+        handler.assert_not_awaited()
+        self.worker._synthesize_auto_tts.assert_awaited_once_with(
+            "Alex left a new tag on the map. Would you like to take a look?")
+        self.worker.play_tts.assert_awaited_once()
+        self.assertEqual(self.worker._announced_place_tag_ids, {"pin-a"})
+
     async def test_connected_friend_name_wins_over_saved_username(self):
         self.worker._room.remote_participants["friend"] = SimpleNamespace(
             identity="friend", name="Alex Chen", metadata=json.dumps({"mira_conversation_id": "friend-id"}))

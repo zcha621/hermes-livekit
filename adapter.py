@@ -1991,6 +1991,12 @@ class LiveKitAdapter(BasePlatformAdapter):
             return await handler(event)
         super().set_message_handler(dispatch)
 
+    def _wants_auto_tts(self, event, session_key, interrupt_event, text_content, media_files):
+        if getattr(event, "_livekit_map_reminder", False):
+            return bool(self._should_auto_tts_for_chat(event.source.chat_id)
+                        and text_content and not media_files)
+        return super()._wants_auto_tts(event, session_key, interrupt_event, text_content, media_files)
+
     def _map_recommendation_recipient(self):
         if not self._room:
             return None
