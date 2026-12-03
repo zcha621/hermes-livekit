@@ -165,22 +165,8 @@ DEFAULT_TRANSCRIPT_MAX_ENTRIES = 80
 DEFAULT_TRANSCRIPT_MAX_CHARS = 12_000
 DEFAULT_TRANSCRIPT_PROMPT_MAX_ENTRIES = 12
 DEFAULT_TRANSCRIPT_PROMPT_MAX_CHARS = 3_000
-# Redis the co-creation map's place-tag nudge queue lives in. The tourism
-# backend RPUSHes a "place_tag_added" entry here whenever a tag lands
-# (repository._push_place_tag_nudge); this adapter drains it at each safe turn
-# boundary. Same Redis the backend's session-state store uses — point both at
-# the same host, or the reminder in the Co-creation doc §7 Option B won't fire.
-# Falls back to localhost so a single-host dev deployment needs no extra wiring.
+# Backend notification queue used alongside authoritative map polling.
 DEFAULT_PLACE_TAG_NUDGE_REDIS_URL = "redis://127.0.0.1:6379/0"
-# Cap the number of pending tags rendered into one turn's prompt so a burst of
-# tags (or a stalled drain) can't bloat the context. The queue itself is
-# trimmed by the backend; this is the model-facing ceiling.
-PLACE_TAG_NUDGE_MAX_RENDERED = 5
-# Per-turn LPOP batch cap: bounds the number of Redis round-trips in a single
-# safe-turn boundary so a long-accumulated queue can't stall the turn. The
-# backend trims the queue to 16; this is well above that, so a full drain
-# happens in one turn.
-NUDGE_DRAIN_BATCH = 32
 AGENT_STATUS_SCHEMA = "mira-agent-status.v1"
 AGENT_STATES = frozenset({"initializing", "idle", "listening", "thinking", "speaking"})
 TOPIC_MAX_LENGTH = 180
@@ -664,6 +650,7 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._silence_task: Optional[asyncio.Task] = None
         self._connect_task: Optional[asyncio.Task] = None
         self._presence_task: Optional[asyncio.Task] = None
+        self._map_watch_task: Optional[asyncio.Task] = None
         self._graceful_leave: bool = False  # set while intentionally leaving
         # Serializes leaving/joining so an empty-room leave and a presence-loop
         # room move never tear down or open connections concurrently.
@@ -739,20 +726,14 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._agent_state_generation = 0
         self._agent_state_lock = asyncio.Lock()
 
-        # Co-creation map (docs/Co-creation.md §7, Option B). The tourism
-        # backend RPUSHes a "place_tag_added" entry to this room's Redis list
-        # whenever the remote traveller tags a place; we drain it at each safe
-        # turn boundary and, on the next safe turn, remind the on-site
-        # traveller by naming the place. Both the Redis client and the
-        # announced-tag set are best-effort: a missing redis lib / unreachable
-        # queue / no DB row all degrade to "no reminder," never a voice failure.
-        # _place_tag_nudge_redis is lazily created on first drain (see
-        # _place_tag_nudge_redis_client). _announced_place_tag_ids is per-room
-        # and cleared in _reset_room_context so a re-join re-arms reminders for
-        # tags added during the same session (rather than suppressing them).
+        # Poll authoritative map state independently of conversational turns.
+        # Redis retains pre-join notifications; DB timestamps cover lost Redis writes.
         self._place_tag_nudge_redis: Optional[Any] = None
-        self._place_tag_nudge_redis_tried = False
+        self._map_redis_retry_at = 0.0
         self._announced_place_tag_ids: set[str] = set()
+        self._map_watch_started_at = datetime.now(tz=timezone.utc)
+        self._map_recommendation_inflight = None
+        self._map_recommendation_retry_at = 0.0
 
         # Video streams are continuously drained to avoid native queue
         # overflows. Only a throttled latest frame is JPEG-encoded in memory.
@@ -936,13 +917,12 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._prepared_tts_source = ""
         self._prepared_tts_text = ""
         self._last_spoken_source = ""
-        # Re-arm the co-creation map reminder: tags added while the room was
-        # live but before this occupancy started (or after a previous
-        # occupancy announced some) become "new" again for the next drain, so
-        # the on-site traveller is reminded of them rather than silently
-        # suppressed. The Redis queue itself still holds un-drained nudges;
-        # this just resets which of them we've already spoken about.
+        # Delivered notifications were acknowledged; undelivered queue entries
+        # remain available for the next occupancy without replaying all old pins.
         self._announced_place_tag_ids.clear()
+        self._map_watch_started_at = datetime.now(tz=timezone.utc)
+        self._map_recommendation_inflight = None
+        self._map_recommendation_retry_at = 0.0
 
     def _participant_connection_metadata(self, identity: str) -> Dict[str, str]:
         """Return the trusted token metadata for a connected participant."""
@@ -1903,6 +1883,7 @@ class LiveKitAdapter(BasePlatformAdapter):
 
     # --- Co-creation map: place-tag nudge queue (docs/Co-creation.md §7) ---
 
+    @meeting_service_method
     def _place_tag_nudge_redis_client(self) -> Optional[Any]:
         """Lazily connect to the Redis holding the place-tag nudge queue.
 
@@ -1913,12 +1894,11 @@ class LiveKitAdapter(BasePlatformAdapter):
         missing ``redis`` lib, an empty/unset URL, or a connection failure all
         return ``None`` — the voice flow is never blocked by the map feature.
         """
-        if self._place_tag_nudge_redis_tried:
+        if self._place_tag_nudge_redis is not None or time.monotonic() < self._map_redis_retry_at:
             return self._place_tag_nudge_redis
-        self._place_tag_nudge_redis_tried = True
         if not REDIS_AVAILABLE:
             return None
-        url = _getenv("MIRA_REDIS_URL", "").strip() or DEFAULT_PLACE_TAG_NUDGE_REDIS_URL
+        url = _service_getenv("MIRA_REDIS_URL", "").strip() or DEFAULT_PLACE_TAG_NUDGE_REDIS_URL
         try:
             client = _redis_lib.Redis.from_url(
                 url, decode_responses=True, socket_connect_timeout=1, socket_timeout=1
@@ -1927,55 +1907,30 @@ class LiveKitAdapter(BasePlatformAdapter):
             self._place_tag_nudge_redis = client
         except Exception as exc:  # noqa: BLE001
             logger.debug(
-                "[%s] place-tag nudge Redis unavailable (%s); reminders disabled",
+                "[%s] place-tag queue unavailable (%s); using saved tag timestamps",
                 self.name, exc,
             )
             self._place_tag_nudge_redis = None
+            self._map_redis_retry_at = time.monotonic() + 30
         return self._place_tag_nudge_redis
 
     @meeting_service_method
-    def _resolve_mira_session_id(self) -> Optional[str]:
-        """Map this room's LiveKit name to its ``mira_session.session_id``.
-
-        Mirrors the lookup in ``_fetch_room_transcript``: one bounded SELECT
-        on ``mira_session`` where ``livekit_room_name == self._room_name``.
-        Returns the session id as a string, or ``None`` on any failure (no
-        ``MIRA_DATABASE_URL``, no SQLAlchemy, no matching row, or a query
-        error). Best-effort — a miss simply means no reminder this turn.
-        """
-        database_url = _service_getenv("MIRA_DATABASE_URL", "").strip()
-        if not database_url:
-            return None
-        room_name = self._room_name
-        if not room_name:
-            return None
+    def _read_recommendation_map(self):
         try:
-            from sqlalchemy import MetaData, Table, create_engine, select
+            from .room_map import fetch_room_map
         except ImportError:
-            return None
-        try:
-            engine = create_engine(database_url, pool_pre_ping=True, future=True)
-            with engine.connect() as conn:
-                metadata = MetaData()
-                sessions = Table("mira_session", metadata, autoload_with=engine)
-                row = conn.execute(
-                    select(sessions.c.session_id).where(
-                        sessions.c.livekit_room_name == room_name
-                    )
-                ).first()
-                return str(row.session_id) if row else None
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[%s] _resolve_mira_session_id failed: %s", self.name, exc)
-            return None
+            from room_map import fetch_room_map
+        return fetch_room_map(self._room_name)
 
     @meeting_service_method
-    def _shared_map_context(self) -> str:
+    def _shared_map_context(self, state=None) -> str:
         try:
             try:
                 from .room_map import fetch_room_map
             except ImportError:
                 from room_map import fetch_room_map
-            state = fetch_room_map(self._room_name)
+            if state is None:
+                state = fetch_room_map(self._room_name)
             if state is None:
                 return "Database traveller context unavailable. Do not guess location, local time or a saved itinerary."
             # Track geometry is for the map/history UI, not thousands of GPS
@@ -2004,132 +1959,142 @@ class LiveKitAdapter(BasePlatformAdapter):
             logger.debug("[%s] shared map read failed: %s", self.name, exc)
             return "Database traveller context is unavailable this turn; do not claim current location, local time or map changes."
 
-    @meeting_service_method
-    def _hydrate_place_tags(self, tag_ids: list[str]) -> list[Dict[str, Any]]:
-        """Fetch the current label/note/author for the given active tags.
-
-        The nudge payload's ``label`` is ``None`` at write time (reverse
-        geocoding hasn't run yet), so the reminder's content must come from
-        the tag row itself — its reverse-geocoded ``label`` and the traveller's
-        ``note`` — never from the nudge text (Co-creation doc §8: present as
-        "your friend tagged this," don't assert facts the tag doesn't carry).
-        Returns ``[]`` on any failure; callers fall back to the nudge's
-        (possibly empty) fields.
-        """
-        database_url = _service_getenv("MIRA_DATABASE_URL", "").strip()
-        if not database_url or not tag_ids:
+    def _queued_map_tags(self, session_id):
+        client = self._place_tag_nudge_redis_client()
+        if client is None:
             return []
         try:
-            from sqlalchemy import MetaData, Table, create_engine, select
+            return client.lrange(f"mira:session:{session_id}:place-tag-nudges", 0, -1)
+        except Exception:
+            self._place_tag_nudge_redis = None
+            self._map_redis_retry_at = time.monotonic() + 30
+            return []
+
+    @staticmethod
+    def _queued_tag_ids(entries, session_id):
+        result = set()
+        for raw in entries:
+            try:
+                item = json.loads(raw)
+                if (isinstance(item, dict) and item.get("kind") == "place_tag_added"
+                        and item.get("session_id") == str(session_id)):
+                    result.add(str(item.get("tag_id") or ""))
+            except (ValueError, TypeError):
+                pass
+        return result
+
+    def _map_recommendation_recipient(self):
+        if not self._room:
+            return None
+        candidates = [p.identity for p in self._room.remote_participants.values()
+                      if _is_human_participant(p) and self._can_bring_agent(p.identity)]
+        candidates.sort(key=lambda identity: (
+            self._participant_connection_metadata(identity).get("mira_room_owner") != "true", identity))
+        return candidates[0] if candidates else None
+
+    def _map_recommendation_safe(self):
+        supervisor = getattr(self, "_room_supervisor", None)
+        turns = getattr(supervisor, "_room_turn_tasks", {}) if supervisor else {}
+        return (self._room is not None and self._current_room_has_humans() and self._agent_state == "idle"
+                and not self._invoked_turn_active and not self._is_playing
+                and not self._speaking_participants and not self._push_to_talk_sessions
+                and self._map_recommendation_inflight is None
+                and not any(worker is self for worker in turns.values())
+                and time.monotonic() >= self._map_recommendation_retry_at)
+
+    async def _check_map_recommendations(self):
+        try:
+            from .map_recommendations import pending_tags, recommendation_prompt
         except ImportError:
-            return []
+            from map_recommendations import pending_tags, recommendation_prompt
+        if not self._map_recommendation_safe() or not self._map_recommendation_recipient():
+            return
+        epoch = self._session_epoch
+        state = await asyncio.to_thread(self._read_recommendation_map)
+        if not state or not state.get("session_id"):
+            return
+        entries = await asyncio.to_thread(self._queued_map_tags, state["session_id"])
+        queued = self._queued_tag_ids(entries, state["session_id"])
+        tags = pending_tags(state, self._announced_place_tag_ids, queued, self._map_watch_started_at)
+        identity = self._map_recommendation_recipient()
+        if not tags or not identity or epoch != self._session_epoch or not self._map_recommendation_safe():
+            return
+        source = self.build_source(chat_id=self._source_chat_id(identity), chat_name=self._room_name,
+                                   chat_type="group", user_id=identity,
+                                   user_name=self._participant_display_name(identity))
+        event = MessageEvent(text="Recommend an itinerary adjustment for the newly tagged map location.",
+                             message_type=MessageType.TEXT, source=source,
+                             message_id=uuid.uuid4().hex[:12], timestamp=datetime.now(tz=timezone.utc))
+        event.channel_prompt = (recommendation_prompt(state, tags) + "\n\n"
+                                + self._shared_map_context(state) + self._mcp_identifier_context(identity))
+        event._livekit_invocation_checked = True
+        event._livekit_map_recommendation = True
+        event._livekit_text_only = False
+        event._map_tag_ids = {tag["tag_id"] for tag in tags}
+        event._map_session_id = state["session_id"]
+        event._map_epoch = epoch
+        event._map_delivered = False
+        # This event is never published or persisted as fabricated participant speech.
+        self._map_recommendation_inflight = event
+        generation = self._activate_invoked_turn()
+        event._map_generation = generation
+        self._active_speaker_identity = identity
+        self._active_speaker_name = "Shared map"
+        self._active_topic = "New place recommendation"
         try:
-            engine = create_engine(database_url, pool_pre_ping=True, future=True)
-            with engine.connect() as conn:
-                metadata = MetaData()
-                tags = Table("mira_place_tag", metadata, autoload_with=engine)
-                people = Table("mira_participant", metadata, autoload_with=engine)
-                sessions = Table("mira_session", metadata, autoload_with=engine)
-                rows = conn.execute(
-                    select(
-                        tags.c.tag_id, tags.c.label, tags.c.note,
-                        people.c.role.label("author_role"), tags.c.status,
-                    ).join(people, people.c.participant_id == tags.c.author_participant_id)
-                    .join(sessions, sessions.c.session_id == tags.c.session_id)
-                    .where(tags.c.tag_id.in_(tag_ids), sessions.c.livekit_room_name == self._room_name)
-                ).fetchall()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[%s] _hydrate_place_tags failed: %s", self.name, exc)
-            return []
-        return [
-            {
-                "tag_id": str(row.tag_id),
-                "label": str(row.label or "").strip(),
-                "note": str(row.note or "").strip(),
-                "author_role": str(row.author_role or ""),
-                "status": str(row.status or "active"),
-            }
-            for row in rows
-        ]
+            await self.handle_message(event)
+            if getattr(event, "_gateway_accepted", None) is False:
+                await self._finish_map_recommendation(event)
+        except Exception:
+            self._map_recommendation_inflight = None
+            self._map_recommendation_retry_at = time.monotonic() + 30
+            self._finish_invoked_turn(generation)
+            await self._set_agent_state("idle", force=True)
+            raise
 
-    def _drain_place_tag_nudges(self) -> str:
-        """Drain this room's place-tag nudge queue and render a reminder block.
-
-        Called from ``_prepare_invoked_event`` at the safe-turn boundary. For
-        each "place_tag_added" nudge we haven't yet announced (tracked by
-        ``_announced_place_tag_ids``), we mark it announced and render a short
-        instruction-to-announce with the tag's facts. Returns "" when there is
-        nothing new (no Redis, no session, empty queue, or all already
-        spoken). The drain is best-effort and cheap: a pop that finds nothing
-        is a no-op, and a missing dependency returns "" without raising.
-        """
-        redis_client = self._place_tag_nudge_redis_client()
-        if redis_client is None:
-            return ""
-        session_id = self._resolve_mira_session_id()
-        if not session_id:
-            return ""
-        queue_key = f"mira:session:{session_id}:place-tag-nudges"
+    async def _watch_map_recommendations(self):
         try:
-            # LPOP each pending entry one at a time; stop at an empty pop.
-            pending: list[Dict[str, Any]] = []
-            for _ in range(NUDGE_DRAIN_BATCH):
-                raw = redis_client.lpop(queue_key)
-                if raw is None:
-                    break
-                try:
-                    entry = json.loads(raw)
-                except (TypeError, ValueError):
-                    continue
-                if not isinstance(entry, dict) or entry.get("kind") != "place_tag_added":
-                    continue
-                tag_id = str(entry.get("tag_id") or "")
-                if not tag_id or tag_id in self._announced_place_tag_ids:
-                    continue
-                self._announced_place_tag_ids.add(tag_id)
-                pending.append(entry)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[%s] nudge drain failed: %s", self.name, exc)
-            return ""
-        if not pending:
-            return ""
-        # Hydrate labels/notes from the tag rows (the nudge's label is None at
-        # write time). Hydration is best-effort: on failure we still announce
-        # with whatever the nudge carried (possibly just "a place").
-        hydrated = {
-            t["tag_id"]: t
-            for t in self._hydrate_place_tags([p.get("tag_id", "") for p in pending])
-        }
-        lines: list[str] = []
-        for entry in pending[:PLACE_TAG_NUDGE_MAX_RENDERED]:
-            tag_id = str(entry.get("tag_id") or "")
-            tag = hydrated.get(tag_id)
-            label = (tag or {}).get("label") or str(entry.get("label") or "").strip()
-            note = (tag or {}).get("note") or str(entry.get("note") or "").strip()
-            author = (tag or {}).get("author_role") or str(entry.get("author_role") or "").strip()
-            place = label or note or "a place"
-            # The on-site companion is the participant the reminder is *for*;
-            # a "tourist" (remote) tag is "your friend", anything else (the
-            # on-site traveller tagging their own location, or an unknown role)
-            # is "your companion". The backend's role vocabulary is
-            # "tourist" / "on_site" (see repository.place_tag write path).
-            who = "your friend" if author == "tourist" else "your companion"
-            line = f"- {who} tagged {place!r}"
-            if note and label:
-                line += f" (note: {note})"
-            lines.append(line)
-        if len(pending) > PLACE_TAG_NUDGE_MAX_RENDERED:
-            lines.append(f"- …and {len(pending) - PLACE_TAG_NUDGE_MAX_RENDERED} more")
-        block = (
-            "Shared map update (co-creation): your remote traveller added "
-            "the following place(s) to the map you can't see. At a safe "
-            "moment in the conversation, remind the on-site traveller by "
-            "naming the place — present it as what their friend tagged, not "
-            "as a verified recommendation, and do not assert any facts about "
-            "the place that the tag itself doesn't carry.\n"
-            + "\n".join(lines)
-        )
-        return block
+            from .map_recommendations import POLL_SECONDS
+        except ImportError:
+            from map_recommendations import POLL_SECONDS
+        while self._running and self._room is not None:
+            try:
+                await self._check_map_recommendations()
+            except Exception as exc:
+                logger.debug("[%s] map recommendation check failed: %s", self.name, exc)
+            await asyncio.sleep(POLL_SECONDS)
+
+    async def _stop_map_watch(self):
+        task, self._map_watch_task = self._map_watch_task, None
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _ack_map_recommendation(self, event):
+        client = self._place_tag_nudge_redis_client()
+        if client is None:
+            return
+        key = f"mira:session:{event._map_session_id}:place-tag-nudges"
+        for raw in client.lrange(key, 0, -1):
+            if self._queued_tag_ids([raw], event._map_session_id) & event._map_tag_ids:
+                client.lrem(key, 1, raw)
+
+    async def _finish_map_recommendation(self, event):
+        if not getattr(event, "_livekit_map_recommendation", False) or event._map_epoch != self._session_epoch:
+            return
+        if event._map_delivered:
+            self._announced_place_tag_ids.update(event._map_tag_ids)
+            try:
+                await asyncio.to_thread(self._ack_map_recommendation, event)
+            except Exception as exc:
+                logger.debug("[%s] map recommendation acknowledgement failed: %s", self.name, exc)
+        else:
+            self._map_recommendation_retry_at = time.monotonic() + 30
+        if self._map_recommendation_inflight is event:
+            self._map_recommendation_inflight = None
+        if event._map_generation == self._invoked_turn_generation:
+            self._finish_invoked_turn(event._map_generation)
+            await self._set_agent_state("idle", force=True)
 
     async def _prepare_invoked_event(
         self,
@@ -2331,22 +2296,8 @@ class LiveKitAdapter(BasePlatformAdapter):
         except Exception as exc:  # noqa: BLE001
             logger.debug("[%s] DB transcript fetch failed, using in-memory only: %s", self.name, exc)
             transcript_context = self._transcript_context()
-        # Co-creation map (docs/Co-creation.md §7, Option B): drain this
-        # room's place-tag nudge queue at the safe-turn boundary. If the remote
-        # traveller tagged a place since the last safe turn, this returns a
-        # short instruction-to-announce block we append to the prompt so the
-        # model reminds the on-site traveller by naming the place on this turn.
-        # Empty string (the common case — no new tags) adds nothing, and a
-        # missing Redis/DB degrades to "" without blocking the turn.
-        place_tag_context = ""
-        try:
-            place_tag_context = await asyncio.to_thread(self._drain_place_tag_nudges)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[%s] place-tag nudge drain failed: %s", self.name, exc)
         map_context = await asyncio.to_thread(self._shared_map_context)
         contextual_prompt = f"{meeting_context}\n\n{transcript_context}\n\n{map_context}"
-        if place_tag_context:
-            contextual_prompt = f"{contextual_prompt}\n\n{place_tag_context}"
         for path in (getattr(event, "media_urls", None) or []):
             provenance = self._capture_provenance.pop(path, "")
             if provenance:
@@ -2858,6 +2809,8 @@ class LiveKitAdapter(BasePlatformAdapter):
 
             # Start silence detection loop
             self._silence_task = asyncio.create_task(self._check_silence_loop())
+            await self._stop_map_watch()
+            self._map_watch_task = asyncio.create_task(self._watch_map_recommendations())
             await self._set_agent_state("idle", force=True)
 
             self._mark_connected()
@@ -2881,6 +2834,7 @@ class LiveKitAdapter(BasePlatformAdapter):
             return True
         except Exception as e:
             logger.error("[%s] Failed to connect to '%s': %s", self.name, self._room_name, e)
+            await self._stop_map_watch()
             room, self._room = self._room, None
             if room is not None:
                 self._graceful_leave = True
@@ -2895,6 +2849,7 @@ class LiveKitAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         """Disconnect from LiveKit room."""
         self._running = False
+        await self._stop_map_watch()
         self._mark_disconnected()
 
         if self._presence_task:
@@ -3103,6 +3058,7 @@ class LiveKitAdapter(BasePlatformAdapter):
                 await super()._process_message_background(event, session_key)
         finally:
             worker._finish_tool_acknowledgement_turn()
+            await worker._finish_map_recommendation(event)
             active_turn.reset(turn_token)
             _text_only_turn.reset(text_token)
             _prepared_voice_generation.reset(voice_token)
@@ -3241,6 +3197,7 @@ class LiveKitAdapter(BasePlatformAdapter):
 
     async def _leave_room(self) -> None:
         """Tear down the current room connection, keeping the adapter running."""
+        await self._stop_map_watch()
         # Stop silence detection and audio streams, but keep self._running
         # so the presence loop can resume us later.
         if self._silence_task:
@@ -4887,6 +4844,9 @@ class LiveKitAdapter(BasePlatformAdapter):
             await self._room.local_participant.publish_data(
                 data, reliable=True, topic="hermes-chat"
             )
+            event = active_turn.get()
+            if not interim and getattr(event, "_livekit_map_recommendation", False):
+                event._map_delivered = True
         except Exception as e:
             logger.debug("[%s] Data channel send failed (non-critical): %s", self.name, e)
 
@@ -5047,6 +5007,9 @@ class LiveKitAdapter(BasePlatformAdapter):
                         wait_for_playout = getattr(self._audio_source, "wait_for_playout", None)
                         if wait_for_playout is not None:
                             await wait_for_playout()
+                        event = active_turn.get()
+                        if not interim and not notice and getattr(event, "_livekit_map_recommendation", False):
+                            event._map_delivered = True
 
                     return SendResult(success=True, message_id=uuid.uuid4().hex[:12])
             except Exception as e:

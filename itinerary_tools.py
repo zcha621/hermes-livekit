@@ -485,7 +485,17 @@ def _send_gateway_command(command: dict) -> dict:
         raise RuntimeError(f"tourism-ai-backend unreachable: {exc}") from exc
 
 
+def _automatic_recommendation_turn():
+    try:
+        from .runtime_context import active_turn
+    except ImportError:
+        from runtime_context import active_turn
+    return bool(getattr(active_turn.get(), "_livekit_map_recommendation", False))
+
+
 async def _handle_save_itinerary_draft(args=None, **kwargs):
+    if _automatic_recommendation_turn():
+        return json.dumps({"error": "Automatic map recommendations are read-only. Ask the owner for approval."})
     args = args or {}
     plan_text = str(args.get("plan_text") or "")
     plan_date = str(args.get("plan_date") or "")
@@ -536,6 +546,8 @@ async def _handle_save_itinerary_draft(args=None, **kwargs):
 
 
 async def _handle_confirm_itinerary_draft(args=None, **kwargs):
+    if _automatic_recommendation_turn():
+        return json.dumps({"error": "Automatic map recommendations are read-only. Ask the owner for approval."})
     args = args or {}
     try:
         expected_revision = int(args.get("expected_revision"))
@@ -586,6 +598,8 @@ _ADD_CONFIRMED_TAG_SCHEMA = {
 
 
 async def _handle_add_confirmed_tag(args=None, **kwargs):
+    if _automatic_recommendation_turn():
+        return json.dumps({"error": "Automatic map recommendations are read-only. Ask the owner for approval."})
     try:
         from .context_tools import active_room, active_turn
         from .room_map import fetch_room_map

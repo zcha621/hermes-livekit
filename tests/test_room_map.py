@@ -54,7 +54,7 @@ class RoomMapTests(unittest.TestCase):
                     self.assertEqual(room_map.fetch_room_map("map-test"), state)
                     args, kwargs = get.call_args
                     self.assertIn(f"/sessions/{room_id}/map-state", args[0])
-                    self.assertEqual(kwargs["params"], {"participant_id": person_id})
+                    self.assertEqual(kwargs["params"], {"participant_id": person_id, "include_track": "false"})
                     token = kwargs["headers"]["Authorization"].removeprefix("Bearer ")
                     claims = jwt.decode(token, key.public_key(), algorithms=["EdDSA"],
                                         audience="tourism-ai-backend", issuer="https://mira.local/auth")

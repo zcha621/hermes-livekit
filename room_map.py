@@ -47,7 +47,7 @@ def fetch_room_map(room_name: str) -> dict | None:
     base = _getenv("MIRA_BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
     response = httpx.get(
         f"{base}/api/v1/sessions/{row.session_id}/map-state",
-        params={"participant_id": row.participant_id}, headers=headers, timeout=3.0,
+        params={"participant_id": row.participant_id, "include_track": "false"}, headers=headers, timeout=3.0,
     )
     response.raise_for_status()
     return response.json()
