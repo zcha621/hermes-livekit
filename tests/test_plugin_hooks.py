@@ -63,6 +63,7 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             registered_tool_names,
             [
+                "get_itinerary_workspace",
                 "save_itinerary_draft",
                 "confirm_itinerary_draft",
                 "add_confirmed_place_to_itinerary",

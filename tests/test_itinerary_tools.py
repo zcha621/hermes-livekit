@@ -213,9 +213,9 @@ class RegisterToolsTests(unittest.TestCase):
         ctx = Mock()
         tools.register_tools(ctx)
 
-        self.assertEqual(ctx.register_tool.call_count, 3)
+        self.assertEqual(ctx.register_tool.call_count, 4)
         names = [call.kwargs["name"] for call in ctx.register_tool.call_args_list]
-        self.assertEqual(names, ["save_itinerary_draft", "confirm_itinerary_draft", "add_confirmed_place_to_itinerary"])
+        self.assertEqual(names, ["get_itinerary_workspace", "save_itinerary_draft", "confirm_itinerary_draft", "add_confirmed_place_to_itinerary"])
         self.assertTrue(all(call.kwargs["toolset"] == "hermes-livekit" for call in ctx.register_tool.call_args_list))
         self.assertTrue(all(call.kwargs["is_async"] for call in ctx.register_tool.call_args_list))
 

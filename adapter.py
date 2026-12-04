@@ -2439,7 +2439,22 @@ class LiveKitAdapter(BasePlatformAdapter):
         if suggestion_id:
             selected_discovery = await asyncio.to_thread(self._selected_discovery_context, suggestion_id)
         map_context = await asyncio.to_thread(self._shared_map_context)
-        contextual_prompt = f"{meeting_context}\n\n{transcript_context}\n\n{map_context}"
+        try:
+            try:
+                from .itinerary_context import load_workspace, planning_prompt
+            except ImportError:
+                from itinerary_context import load_workspace, planning_prompt
+            workspace = await asyncio.to_thread(load_workspace, self, identity)
+            event._livekit_itinerary_version = workspace.get("version")
+            itinerary_context = planning_prompt(workspace)
+        except Exception:
+            event._livekit_itinerary_version = None
+            itinerary_context = (
+                "The current speaker's itinerary workspace is unavailable this turn. "
+                "Use get_itinerary_workspace to retry; do not infer a missing plan or reuse an old plan. "
+                "You can discuss ideas here, but do not claim they were saved until a write succeeds."
+            )
+        contextual_prompt = f"{meeting_context}\n\n{transcript_context}\n\n{map_context}\n\n{itinerary_context}"
         if selected_discovery:
             contextual_prompt += "\n\n" + selected_discovery
         self._prune_stale_captures(event)

@@ -9,6 +9,7 @@ author: kortexa-ai
 # Core reads and itinerary writes are native tools, independent of SOUL.
 # The MCP server remains available for other Hermes surfaces.
 provides_tools:
+  - get_itinerary_workspace
   - save_itinerary_draft
   - confirm_itinerary_draft
   - add_confirmed_place_to_itinerary

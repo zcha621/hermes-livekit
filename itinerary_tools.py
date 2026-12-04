@@ -162,6 +162,14 @@ _CONFIRM_ITINERARY_DRAFT_SCHEMA = {
 def _session_source():
     """Best-effort (platform, user_id, hermes_session_id) for the current turn."""
     try:
+        from .runtime_context import active_turn
+    except ImportError:
+        from runtime_context import active_turn
+    event = active_turn.get()
+    source = getattr(event, "source", None)
+    if source is not None and getattr(source, "user_id", None):
+        return "livekit", source.user_id, source.chat_id
+    try:
         from gateway.session_context import get_session_env
     except Exception:
         return "livekit", "unknown", "unknown"
@@ -493,6 +501,62 @@ def _automatic_recommendation_turn():
     return bool(getattr(active_turn.get(), "_livekit_map_recommendation", False))
 
 
+def _turn_version():
+    try:
+        from .runtime_context import active_turn
+    except ImportError:
+        from runtime_context import active_turn
+    return getattr(active_turn.get(), "_livekit_itinerary_version", None)
+
+
+def _remember_version(result):
+    try:
+        from .runtime_context import active_turn
+    except ImportError:
+        from runtime_context import active_turn
+    event = active_turn.get()
+    if event is not None and result.get("version"):
+        event._livekit_itinerary_version = result["version"]
+
+
+_READ_ITINERARY_WORKSPACE_SCHEMA = {
+    "name": "get_itinerary_workspace",
+    "description": "Read your current speaker's personal itinerary from the same planning workspace used by the browser. Works during meetings even without a saved plan. Returns both draft and confirmed revision numbers and one paginated plan. Use plan=draft for pending edits, plan=confirmed for the approved schedule. Read all pages before rewriting a plan; context_changed means restart. No account or room arguments are accepted.",
+    "parameters": {"type": "object", "additionalProperties": False, "properties": {
+        "plan": {"type": "string", "enum": ["draft", "confirmed"], "default": "draft"},
+        "offset": {"type": "integer", "minimum": 0, "default": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+        "snapshot": {"type": "string"},
+    }},
+}
+
+
+async def _handle_get_itinerary_workspace(args=None, **kwargs):
+    try:
+        from .runtime_context import active_room
+        from .itinerary_context import load_workspace
+        from .context_tools import bounded_result
+    except ImportError:
+        from runtime_context import active_room
+        from itinerary_context import load_workspace
+        from context_tools import bounded_result
+    adapter = active_room.get()
+    if adapter is None:
+        return json.dumps({"error": "No active LiveKit meeting context"})
+    try:
+        _, identity, _ = _session_source()
+        workspace = await asyncio.to_thread(load_workspace, adapter, identity)
+        _remember_version(workspace)
+        key = "itinerary" if (args or {}).get("plan") == "confirmed" else "draft"
+        result = {"linked": workspace.get("linked"), "version": workspace.get("version"),
+                  "selected_plan": key, "itinerary": workspace.get(key),
+                  "draft_revision": (workspace.get("draft") or {}).get("revision"),
+                  "confirmed_revision": (workspace.get("itinerary") or {}).get("revision")}
+        return bounded_result(result, "get_confirmed_itinerary", args or {})
+    except Exception:
+        return json.dumps({"error": "Personal itinerary unavailable; do not assume it is empty or reuse an earlier plan."})
+
+
 async def _handle_save_itinerary_draft(args=None, **kwargs):
     if _automatic_recommendation_turn():
         return json.dumps({"error": "Automatic map recommendations are read-only. Ask the owner for approval."})
@@ -530,15 +594,20 @@ async def _handle_save_itinerary_draft(args=None, **kwargs):
             "chat_id": hermes_session_id, "hermes_session_id": hermes_session_id,
         }
         workspace = await asyncio.to_thread(_post_gateway_command, {"action": "load", "source": source})
+        expected_version = _turn_version() or workspace.get("version")
+        if expected_version and workspace.get("version") != expected_version:
+            return json.dumps({"error": "The itinerary changed since this turn began. Reload with get_itinerary_workspace and reconcile the changes before saving."})
         _retain_stop_details(draft, workspace.get("draft") or workspace.get("itinerary"))
         _apply_stop_locations(draft, args.get("stop_locations", []))
         result = await asyncio.to_thread(_post_gateway_command,
             {
                 "action": "revise",
+                "expected_version": expected_version,
                 "source": source,
                 "draft": draft,
             }
         )
+        _remember_version(result)
         return json.dumps(result, ensure_ascii=False, default=str)
     except Exception as exc:
         logger.warning("save_itinerary_draft failed: %s", exc)
@@ -559,6 +628,7 @@ async def _handle_confirm_itinerary_draft(args=None, **kwargs):
         result = _post_gateway_command(
             {
                 "action": "confirm",
+                "expected_version": _turn_version(),
                 "source": {
                     "platform": platform,
                     "user_id": user_id,
@@ -568,6 +638,7 @@ async def _handle_confirm_itinerary_draft(args=None, **kwargs):
                 "expected_revision": expected_revision,
             }
         )
+        _remember_version(result)
         return json.dumps(result, ensure_ascii=False, default=str)
     except Exception as exc:
         logger.warning("confirm_itinerary_draft failed: %s", exc)
@@ -640,6 +711,7 @@ async def _handle_add_confirmed_tag(args=None, **kwargs):
 def register_tools(ctx) -> None:
     """Expose the itinerary save/confirm write path as native Hermes tools."""
     registrations = (
+        (_READ_ITINERARY_WORKSPACE_SCHEMA, _handle_get_itinerary_workspace, "📋"),
         (_SAVE_ITINERARY_DRAFT_SCHEMA, _handle_save_itinerary_draft, "\U0001f4be"),
         (_CONFIRM_ITINERARY_DRAFT_SCHEMA, _handle_confirm_itinerary_draft, "✅"),
         (_ADD_CONFIRMED_TAG_SCHEMA, _handle_add_confirmed_tag, "📍"),

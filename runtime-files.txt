@@ -19,3 +19,4 @@ plugin.yaml
 LICENSE
 README.md
 runtime-files.txt
+itinerary_context.py
