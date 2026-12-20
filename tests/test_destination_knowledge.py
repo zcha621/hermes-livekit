@@ -55,13 +55,32 @@ class EvidenceTests(TestCase):
 
     def test_prompt_keeps_checked_dates_and_status_but_not_coordinates(self):
         prompt = knowledge.knowledge_prompt(answer())
-        for expected in ("Places matching the speaker's words", '"status": "closed"', '"checked": "2026-12-20"',
-                         "Closed after a slip", '"distance_m": 1604', "kauri hygiene station",
+        for expected in ("Records matching the speaker's words", '"status": "closed"', '"checked": "2026-12-20"',
+                         "Closed after a slip", '"distance_m": 1604', '"hours": "Daylight hours"',
+                         "Waitākere Ranges Regional Park (the traveller is here)",
                          "https://council.example/kitekite", "say when it was checked"):
             self.assertIn(expected, prompt)
         for private in ("174.487", "internal_code", "place_id", '"tips"'):
             self.assertNotIn(private, prompt)
-        self.assertIn("No place matched the speaker's words", knowledge.knowledge_prompt(answer(matched=False)))
+
+    def test_every_turn_pays_little_and_an_unrelated_turn_pays_almost_nothing(self):
+        crowded = answer()
+        crowded["destinations"][0]["summary"] = "A long description. " * 200
+        crowded["destinations"][0]["guide_notes"] = ["A long note. " * 40] * 12
+        crowded["places"] = [dict(crowded["places"][0], name=f"Place {number}", summary="Long. " * 300)
+                             for number in range(12)]
+        self.assertLess(len(knowledge.knowledge_prompt(crowded).encode()), 2600)
+        self.assertNotIn("Long.", knowledge.knowledge_prompt(crowded))
+        for place in crowded["places"]:
+            place["matched_request"] = False
+        nearby = knowledge.knowledge_prompt(crowded)
+        self.assertLess(len(nearby.encode()), 700)
+        self.assertIn("Nearest curated places: Place 0 (waterfall, closed, 1604 m east)", nearby)
+        self.assertIn("Call search_destination_knowledge", nearby)
+        # Without a position there is nothing nearby to name, so nothing is added.
+        for place in crowded["places"]:
+            place["distance_m"] = None
+        self.assertEqual(knowledge.knowledge_prompt(crowded), "")
 
     def test_no_covered_destination_adds_nothing_to_the_turn(self):
         for empty in (None, {}, {"destinations": [], "places": []}, {"destinations": "x"[:0]}):
@@ -188,7 +207,7 @@ class TurnIntegrationTests(IsolatedAsyncioTestCase):
         room, text, position = self.fetch.call_args.args
         self.assertEqual((room, position), (self.worker._room_name, (-36.9545, 174.469)))
         self.assertIn("short walk", text)
-        self.assertIn("Curated destination knowledge for this turn", event.channel_prompt)
+        self.assertIn("Curated destination records for this turn", event.channel_prompt)
         self.assertIn("Kitekite Falls", event.channel_prompt)
         self.assertIn("Closed after a slip", event.channel_prompt)
 
