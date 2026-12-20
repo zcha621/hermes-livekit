@@ -381,6 +381,11 @@ def register(ctx) -> None:
         from context_tools import register_tools as register_context_tools
     register_context_tools(ctx)
     try:
+        from .destination_knowledge import register_tools as register_knowledge_tools
+    except ImportError:
+        from destination_knowledge import register_tools as register_knowledge_tools
+    register_knowledge_tools(ctx)
+    try:
         from .event_research import register_tools as register_research_tools
     except ImportError:
         from event_research import register_tools as register_research_tools

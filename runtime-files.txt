@@ -5,6 +5,7 @@ configure_event_cron.py
 configure_yaml.py
 context_budget.py
 context_tools.py
+destination_knowledge.py
 event_research.py
 itinerary_tools.py
 interaction_privacy.py

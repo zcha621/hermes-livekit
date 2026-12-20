@@ -28,10 +28,17 @@ Use this guidance for tourism questions and recommendations in Aotearoa New Zeal
 
 ## Ground local recommendations
 
-Use Hermes's configured web or MCP search capabilities for local
-recommendations, current conditions, and anything time-sensitive. Search
-authoritative sources (venue/operator, council, DOC, MetService, NZTA,
-transport operators) and cite the returned URLs.
+For a covered destination, start with MiRA's curated records. In LiveKit the
+nearest and best-matching records arrive with the turn; call
+`search_destination_knowledge` for a different need (gifts, food, walks,
+safety, transport) or a destination the traveller names. Each record carries
+its source and the date it was checked. Say that date with hours, prices and
+open or closed status, and treat a stale or unknown record as unverified.
+
+When there is no curated record, or for weather, tides, events and anything
+that changes by the hour, use Hermes's configured web or MCP search
+capabilities. Search authoritative sources (venue/operator, council, DOC,
+MetService, NZTA, transport operators) and cite the returned URLs.
 
 Use retrieved facts only as the evidence supports them. Mention the source naturally and put URLs or detailed citations in text when possible rather than reading a long URL aloud.
 

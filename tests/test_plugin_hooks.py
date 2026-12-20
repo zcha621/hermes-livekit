@@ -71,6 +71,7 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
                 "get_confirmed_itinerary",
                 "get_traveller_location",
                 "get_meeting_transcript",
+                "search_destination_knowledge",
                 "search_event_sources",
                 "inspect_event_source",
                 "publish_event_sources",

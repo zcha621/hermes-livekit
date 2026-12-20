@@ -40,12 +40,13 @@ from typing import Any, Dict, Optional, Union
 try:
     from .context_tools import active_room, active_turn
     from .itinerary_context import load_workspace, planning_prompt
-    from . import travel_guide
+    from . import destination_knowledge, travel_guide
     from .context_budget import bounded_json, excerpt, map_evidence, transcript_evidence
     from .service_access import MeetingServiceAccess, meeting_service_method, room_service_call, service_env as _service_getenv
 except ImportError:
     from context_tools import active_room, active_turn
     from itinerary_context import load_workspace, planning_prompt
+    import destination_knowledge
     import travel_guide
     from context_budget import bounded_json, excerpt, map_evidence, transcript_evidence
     from service_access import MeetingServiceAccess, meeting_service_method, room_service_call, service_env as _service_getenv
@@ -2040,6 +2041,12 @@ class LiveKitAdapter(BasePlatformAdapter):
         return fetch_room_map(self._room_name)
 
     @meeting_service_method
+    def _destination_knowledge_context(self, text: str, position) -> str:
+        return destination_knowledge.knowledge_prompt(
+            destination_knowledge.fetch_destination_knowledge(self._room_name, text, position)
+        )
+
+    @meeting_service_method
     def _selected_discovery_context(self, suggestion_id: str) -> str:
         try:
             try:
@@ -2486,23 +2493,36 @@ class LiveKitAdapter(BasePlatformAdapter):
         include_events = bool(suggestion_id or (owner and travel_guide.EVENT_REQUEST.search(
             cleaned.replace("’", "'"))))
 
-        async def read(name, operation, *args):
+        async def read(name, operation, *args, timeout=TURN_CONTEXT_TIMEOUT_SECONDS):
             try:
-                return await asyncio.wait_for(
-                    asyncio.to_thread(operation, *args), timeout=TURN_CONTEXT_TIMEOUT_SECONDS,
-                )
+                return await asyncio.wait_for(asyncio.to_thread(operation, *args), timeout=timeout)
             except Exception as exc:
                 logger.debug("[%s] %s unavailable (%s)", self.name, name, type(exc).__name__)
                 return None
 
+        map_read = asyncio.ensure_future(read("map", self._read_recommendation_map))
+
+        async def knowledge():
+            # Curated places are ranked from the traveller's fresh fix, so this
+            # read follows the map read and gets only the rest of the deadline.
+            position = destination_knowledge.fresh_position(await map_read, owner)
+            remaining = TURN_CONTEXT_TIMEOUT_SECONDS - (time.monotonic() - started)
+            if remaining < 0.2:
+                return None
+            return await read(
+                "destination knowledge", self._destination_knowledge_context, cleaned, position,
+                timeout=remaining,
+            )
+
         reads = [
             read("transcript", self._fetch_room_transcript, self._transcript_prompt_max_entries * 2),
-            read("map", self._read_recommendation_map),
+            map_read,
             read("workspace", load_workspace, self, identity),
+            knowledge(),
         ]
         if include_events:
             reads.append(read("events", self._selected_discovery_context, suggestion_id))
-        db_entries, state, workspace, *events = await asyncio.gather(*reads)
+        db_entries, state, workspace, local_knowledge, *events = await asyncio.gather(*reads)
         try:
             transcript_context = self._merge_db_transcript_into_context(db_entries or [])
         except Exception:
@@ -2544,6 +2564,8 @@ class LiveKitAdapter(BasePlatformAdapter):
             window, remarks, voice=not getattr(event, "_livekit_text_only", False), owner=owner,
         )
         contextual_prompt = "\n\n".join((meeting_context, transcript_context, map_context, itinerary_context, guide))
+        if local_knowledge:
+            contextual_prompt += "\n\n" + local_knowledge
         if events:
             contextual_prompt += "\n\n" + (events[0] or
                 "Event discovery unavailable. Never reuse expired results or infer that no events exist.")
