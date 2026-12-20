@@ -18,6 +18,49 @@ and MCP servers as the GUI/CLI, plus the MiRA tools. The plugin does not call
 the backend before or after ordinary model turns. The complete operator guide is
 [`docs/deployment/HERMES-SETUP.md`](../../docs/deployment/HERMES-SETUP.md).
 
+## Live guide turns
+
+After authorization, the adapter reads the map, speaker workspace and labelled
+room history concurrently. A selected event or an owner's event question also
+loads the existing daily research in parallel. Each read has a 1.8 second wait
+limit. Late responses cannot change the turn. An unavailable plan is different
+from an empty plan. The scoped tools can refresh missing evidence.
+
+The guide compares the owner's fresh GPS clock with the confirmed schedule.
+It highlights the current activity, the next stop and the gap between them
+before travel. For example, at 1:05 pm with lunch ending at 1:15 and a museum
+booking at 2:00, only 45 minutes remain before allowing for transit. A stale
+fix or another person's phone cannot supply the owner's current location.
+Straight-line distances to active pins help compare options without promising
+route times. Recent remarks from connected companions are quoted for up to
+three minutes as suggestions. The ordinary transcript remains available for
+recall. Neither a remark nor a pin authorizes an itinerary change.
+
+Private owner questions such as “What time is it?” or “What's my next stop?”
+can use a direct English answer through the normal gateway delivery path.
+The next-stop shortcut requires a clear same-day confirmed stop and no draft.
+Shared, ambiguous, combined or media-bearing requests use the model. Event
+leads require date and venue checks. New nature stops, locally made gifts and
+opening details depend on the configured search tools and source coverage.
+
+On runners with `_send_voice_reply` and an OpenAI-compatible Kokoro profile,
+a long sanitized answer can start playing after its first sentence. The rest
+synthesizes in the same profile during playback. This can make two synthesis
+requests per reply. To disable it, set
+`platforms.livekit.extra.audio.overlap_speech` to `false`. Short replies
+and other providers keep a single synthesis request. An interruption,
+privacy change or superseding turn discards pending continuation audio.
+If the continuation fails or is still unavailable four seconds after the
+opening is queued, the spoken answer may stop early.
+
+The adapter logs STT queue and decode time, context preparation time and
+voice input to first audio frame in milliseconds. The last measure starts
+when the completed recording reaches the adapter and ends at the first
+submitted reply frame. It excludes endpointing, network and device playout.
+Use a test room with the intended profile before rollout. Compare short
+questions, event searches and longer spoken plans. Interrupt a long answer,
+then verify that the next turn starts without audio from the previous reply.
+
 ## Concurrent rooms
 
 The registered adapter is `MultiRoomLiveKitAdapter`. It discovers every
