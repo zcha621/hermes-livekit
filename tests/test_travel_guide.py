@@ -136,6 +136,36 @@ class LiveGuideTests(IsolatedAsyncioTestCase):
         finally:
             mod._text_only_turn.reset(token)
 
+    async def test_beam_clock_and_greeting_avoid_camera_even_with_live_video(self):
+        worker = self.worker
+        worker._auto_vision = worker._context_vision = True
+        with patch.object(worker, "_queue_video_for_text") as camera, \
+                patch.object(worker, "_queue_latest_video_frame") as screen:
+            event = await self.prepare("What time is it here?")
+            self.assertEqual(await worker._message_handler(event), "It's 1:05 pm here.")
+            await self.prepare("How are you?")
+            camera.assert_not_called()
+            screen.assert_not_called()
+            await self.prepare("What's this sign here?")
+            camera.assert_called()
+
+    async def test_beam_text_and_final_transcript_match_for_multiline_recommendation(self):
+        worker = self.worker
+        worker._room.local_participant = SimpleNamespace(identity="agent")
+        del worker._publish_transcript_entry
+        del worker._publish_agent_event
+        worker._send_interaction = AsyncMock()
+        message = "A short park walk.\n\nCheck access first.\n[Source](https://example.org/park)"
+        token = mod._text_only_turn.set(True)
+        try:
+            await worker.send("test-room", message)
+        finally:
+            mod._text_only_turn.reset(token)
+        chat, transcript = worker._send_interaction.await_args_list[:2]
+        self.assertEqual(chat.kwargs["topic"], "hermes-chat")
+        self.assertEqual(chat.args[0].decode(), message)
+        self.assertEqual(json.loads(transcript.args[0])["payload"]["transcript"], message)
+
     async def test_changed_privacy_and_combined_questions_do_not_take_shortcut(self):
         event = await self.prepare("What time is it?")
         self.worker._privacy.change(True)

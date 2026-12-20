@@ -178,6 +178,11 @@ AGENT_STATUS_SCHEMA = "mira-agent-status.v1"
 AGENT_STATES = frozenset({"initializing", "idle", "listening", "thinking", "speaking"})
 TOPIC_MAX_LENGTH = 180
 MAX_IMAGE_STREAM_BYTES = 12 * 1024 * 1024
+# "Here" can refer to the phone's clock without referring to the camera.
+# Explicitly attached media always stays on the normal multimodal path.
+CLOCK_QUESTION_RE = re.compile(r"\bwhat time is it(?: here| now)?[.?!\s]*$", re.I)
+SOCIAL_TURN_RE = re.compile(r"(?:hi|hello|hey|good (?:morning|afternoon|evening)|"
+                            r"how are you(?: doing)?|thank you|thanks)[.?!\s]*", re.I)
 VISUAL_UTTERANCE_RE = re.compile(
     r"\b("
     r"see|look|watch|show|visible|visual|camera|face|screen|share|"
@@ -1631,7 +1636,11 @@ class LiveKitAdapter(BasePlatformAdapter):
         kind: str = "speech",
     ) -> Dict[str, Any]:
         """Append one labeled room utterance to bounded in-memory context."""
-        compact = re.sub(r"\s+", " ", str(text or "")).strip()
+        # Beam and web deduplicate chat against the final transcript by exact
+        # text. Preserve paragraph boundaries for text replies, including links.
+        compact = str(text or "").strip()
+        if role != "assistant" or kind != "response":
+            compact = re.sub(r"\s+", " ", compact)
         if not compact:
             return {}
         self._transcript_sequence += 1
@@ -1663,7 +1672,7 @@ class LiveKitAdapter(BasePlatformAdapter):
             role,
             name,
             identity,
-            compact,
+            " ".join(compact.split()),
         )
         return entry
 
@@ -2544,7 +2553,9 @@ class LiveKitAdapter(BasePlatformAdapter):
         # Attach only after invocation/authorization and current context reads.
         # Existing user-selected media retains its explicit source selection.
         if (self._auto_vision and self._context_vision and not getattr(event, "media_urls", None)
-                and not getattr(event, "_livekit_quick_reply", None)):
+                and not getattr(event, "_livekit_quick_reply", None)
+                and not CLOCK_QUESTION_RE.fullmatch(cleaned)
+                and not SOCIAL_TURN_RE.fullmatch(cleaned)):
             self._queue_latest_video_frame(identity, preferred_source="screen")
             self._queue_video_for_text("camera", identity)
             event.media_urls, event.media_types = self._drain_pending_captures()
@@ -3922,6 +3933,8 @@ class LiveKitAdapter(BasePlatformAdapter):
     @staticmethod
     def _should_attach_video(text: str) -> bool:
         """Avoid making ordinary voice turns pay the vision-analysis latency."""
+        if CLOCK_QUESTION_RE.fullmatch(text or ""):
+            return False
         return bool(VISUAL_UTTERANCE_RE.search(text or ""))
 
     def _cleanup_participant_video(self, identity: str) -> None:
