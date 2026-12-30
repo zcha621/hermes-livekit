@@ -213,8 +213,10 @@ class MapRecommendationTests(IsolatedAsyncioTestCase):
         await self.worker._check_map_recommendations()
         await asyncio.gather(*list(self.worker._background_tasks))
         handler.assert_not_awaited()
-        self.worker._synthesize_auto_tts.assert_awaited_once_with(
-            "Alex left a new tag on the map. Would you like to take a look?")
+        self.worker._synthesize_auto_tts.assert_awaited_once()
+        text, source = self.worker._synthesize_auto_tts.await_args.args
+        self.assertEqual(text, "Alex left a new tag on the map. Would you like to take a look?")
+        self.assertEqual(source.user_id, "owner")
         self.worker.play_tts.assert_awaited_once()
         self.assertEqual(self.worker._announced_place_tag_ids, {"pin-a"})
 

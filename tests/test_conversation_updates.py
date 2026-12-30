@@ -100,9 +100,19 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
     async def test_final_response_invalidates_late_update_synthesis(self):
         generation = self.worker._tool_ack_generation
         loop = asyncio.get_running_loop()
+        # The mock must finish the turn *before* synthesis returns. Scheduling
+        # the callback alone races an already-complete executor future.
+        import threading
+        finished = threading.Event()
+
+        def close_turn():
+            self.worker._finish_tool_acknowledgement_turn()
+            finished.set()
+
         def synthesize(*, text, output_path):
             Path(output_path).write_bytes(b'test')
-            loop.call_soon_threadsafe(self.worker._finish_tool_acknowledgement_turn)
+            loop.call_soon_threadsafe(close_turn)
+            finished.wait(timeout=3)
             return json.dumps({'success': True, 'file_path': output_path})
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(mod.tempfile, 'gettempdir', return_value=directory), \
@@ -110,6 +120,7 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
                 patch('tools.tts_tool.text_to_speech_tool', side_effect=synthesize), \
                 patch.object(self.worker, 'play_tts', AsyncMock()) as play:
             await self.worker._speak_conversation_update('Still checking.', generation)
+            self.assertTrue(finished.is_set())
             play.assert_not_awaited()
             self.assertEqual(list(Path(directory).rglob('*.mp3')), [])
 

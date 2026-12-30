@@ -2388,21 +2388,10 @@ class LiveKitAdapter(BasePlatformAdapter):
         )
         await self._publish_transcript_entry(
             entry,
-            # LiveKit audio has already been transcribed before it reaches the
-            # gateway.  Such turns are deliberately represented as TEXT so
-            # Hermes does not mistake an attached camera JPEG for a VOICE
-            # attachment and send the JPEG through STT.  Retain native
-            # transcription publication through explicit event metadata.
+            # Already transcribed audio enters Hermes as TEXT, even with a camera frame.
             publish_standard=(
                 event.message_type == MessageType.VOICE
-                # getattr, not attribute access: the installed gateway's
-                # MessageEvent has no ``metadata`` field (older builds); the
-                # spoken-transcript flag is only ever present on newer ones.
-                or bool(
-                    getattr(event, "metadata", None)
-                    and getattr(event, "metadata", {})
-                    .get("livekit_spoken_transcript")
-                )
+                or bool(getattr(event, "_livekit_spoken_transcript", False))
             ),
         )
 
@@ -4158,7 +4147,12 @@ class LiveKitAdapter(BasePlatformAdapter):
             # Transcribe using hermes STT pipeline. transcribe_audio resolves
             # the model from stt config internally when called with no model
             # arg — same pattern other gateway adapters use.
-            from tools.transcription_tools import transcribe_audio
+            try:
+                from speech.transcription.transcriber import transcribe_audio
+            except ModuleNotFoundError as error:
+                if error.name not in ("speech", "speech.transcription", "speech.transcription.transcriber"):
+                    raise
+                from tools.transcription_tools import transcribe_audio
             # The local Whisper backend is not safe or fast under overlapping
             # calls; serialize utterances to avoid the 20s+ stalls seen in logs.
             queued = time.monotonic()
@@ -4245,18 +4239,9 @@ class LiveKitAdapter(BasePlatformAdapter):
             media_types=media_types,
             timestamp=datetime.now(tz=timezone.utc),
         )
-        # Newer gateways accept a ``metadata`` kwarg on MessageEvent and use
-        # it for spoken-transcript publication; older ones (the installed
-        # 0.16.0) do not have the field. Set it post-construction so the
-        # adapter runs on both: on old builds the attribute simply sits
-        # unused (reads use getattr with a default).
-        try:
-            event.metadata = {
-                "livekit_spoken_transcript": True,
-                "media_already_transcribed": True,
-            }
-        except (AttributeError, TypeError):
-            pass
+        # Hermes native admission only accepts platform-specific metadata on
+        # WhatsApp. Keep the UI/itinerary marker local to this LiveKit turn.
+        event._livekit_spoken_transcript = True
         return event
 
     # -- Inbound data channel + frame capture -------------------------------
@@ -5629,7 +5614,12 @@ class LiveKitAdapter(BasePlatformAdapter):
         # the core non-spoken-block stage explicitly.  It handles complete and
         # truncated <think> blocks without changing the data-channel response.
         try:
-            from tools.tts_text_normalize import strip_nonspoken_blocks
+            try:
+                from speech.synthesis.text_normalize import strip_nonspoken_blocks
+            except ModuleNotFoundError as error:
+                if error.name not in ("speech", "speech.synthesis", "speech.synthesis.text_normalize"):
+                    raise
+                from tools.tts_text_normalize import strip_nonspoken_blocks
 
             text = strip_nonspoken_blocks(_meeting_output_text(source_text))
         except Exception:
@@ -5731,6 +5721,36 @@ class LiveKitAdapter(BasePlatformAdapter):
 
 class RoomLiveKitAdapter(LiveKitAdapter):
     """A pinned media connection; its supervisor owns presence and dispatch."""
+
+    def build_source(self, *args, **kwargs):
+        """The shared gateway owns the transport. The room's DB binding selects the runtime."""
+        supervisor = getattr(self, "_room_supervisor", None)
+        if supervisor is None:
+            return super().build_source(*args, **kwargs)
+        slug = self._room_agent_profile_slug
+        runner = getattr(supervisor, "gateway_runner", None)
+        config = getattr(runner, "config", None)
+        if not slug or not getattr(config, "multiplex_profiles", False):
+            return supervisor.build_source(*args, **kwargs)
+
+        # A profile stamp alone fails Hermes native admission. Both the initial
+        # matcher and queued replay need the same registered, server-owned scope.
+        # No participant identity, room name or incoming payload selects this route.
+        from gateway.profile_routing import ProfileRoute
+        scope = "mira-profile:" + slug
+        route = ProfileRoute(name=scope, platform="livekit", guild_id=scope, profile=slug)
+        if route not in config.profile_routes:
+            served = getattr(config, "_runtime_profile_homes", None) or ()
+            if not any(name == slug and home.is_dir() for name, home in served):
+                raise RuntimeError("LiveKit profile is not served by this gateway")
+            config.profile_routes = sorted(
+                [*config.profile_routes, route], key=lambda r: r.specificity, reverse=True
+            )
+        kwargs["scope_id"] = scope
+        source = supervisor.build_source(*args, **kwargs)
+        if source.profile != slug or getattr(source, "profile_route_rejected", False):
+            raise RuntimeError("LiveKit profile route did not resolve to the room agent")
+        return source
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         self._event_loop = asyncio.get_running_loop()

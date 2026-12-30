@@ -25,6 +25,9 @@ ADAPTER_SPEC.loader.exec_module(livekit_adapter)
 
 # The production plugin registry is populated before its adapter factory runs.
 # Unit tests import the module directly, so seed the same dynamic enum allowlist.
+# Recent Hermes versions populate both names and aliases in one lazy scan.
+if hasattr(gateway_config.Platform, "_bundled_plugin_platforms"):
+    gateway_config.Platform._bundled_plugin_platforms()
 gateway_config._Platform__bundled_plugin_names = (
     gateway_config._Platform__bundled_plugin_names or set()
 ) | {"livekit"}
@@ -824,8 +827,8 @@ class AsyncAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(event.message_type, livekit_adapter.MessageType.TEXT)
-        self.assertTrue(event.metadata["livekit_spoken_transcript"])
-        self.assertTrue(event.metadata["media_already_transcribed"])
+        self.assertTrue(event._livekit_spoken_transcript)
+        self.assertFalse(getattr(event, "metadata", None))
         self.assertEqual(event.media_types, ["image/jpeg"])
         self.assertEqual(Path(event.media_urls[0]).read_bytes(), b"camera-jpeg")
         os.unlink(event.media_urls[0])

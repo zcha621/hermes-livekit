@@ -682,7 +682,8 @@ async def _handle_add_confirmed_tag(args=None, **kwargs):
         return json.dumps({"error": "No active owner voice turn"})
     identity = str(getattr(event.source, "user_id", "") or "")
     metadata = worker._participant_connection_metadata(identity)
-    spoken = bool((getattr(event, "metadata", None) or {}).get("livekit_spoken_transcript"))
+    spoken = bool(getattr(event, "_livekit_spoken_transcript", False)
+                  or (getattr(event, "metadata", None) or {}).get("livekit_spoken_transcript"))
     if metadata.get("mira_room_owner") != "true" or not spoken:
         return json.dumps({"error": "A verbal confirmation from the room owner is required"})
     args = args or {}

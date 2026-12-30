@@ -21,6 +21,42 @@ class MultiRoomTests(IsolatedAsyncioTestCase):
         worker.disconnect = AsyncMock(side_effect=disconnect)
         return worker
 
+    def test_room_profile_uses_registered_transport_and_validated_scope(self):
+        from pathlib import Path
+        import sys
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Route:
+            name: str
+            platform: str
+            guild_id: str
+            profile: str
+            specificity = 2
+
+        config = SimpleNamespace(multiplex_profiles=True, profile_routes=[],
+                                 _runtime_profile_homes=[("guide", Path.cwd())])
+        self.adapter.gateway_runner = SimpleNamespace(config=config)
+        worker = self.worker("test")
+        worker._room_agent_profile_slug = "guide"
+        self.addCleanup(mod.LIVE_ADAPTERS.discard, worker)
+        source = SimpleNamespace(profile="guide", profile_route_rejected=False)
+        with patch.dict(sys.modules, {"gateway.profile_routing": SimpleNamespace(ProfileRoute=Route)}), \
+             patch.object(self.adapter, "build_source", return_value=source) as build:
+            for _ in range(2):
+                self.assertIs(worker.build_source(chat_id="test:turn", scope_id="untrusted"), source)
+            build.assert_called_with(chat_id="test:turn", scope_id="mira-profile:guide")
+            self.assertEqual(len(config.profile_routes), 1)
+            self.assertEqual(config.profile_routes[0].platform, "livekit")
+            self.assertEqual(config.profile_routes[0].profile, "guide")
+            source.profile = "other"
+            with self.assertRaises(RuntimeError):
+                worker.build_source(chat_id="test:turn")
+            worker._room_agent_profile_slug = "unserved"
+            with self.assertRaises(RuntimeError):
+                worker.build_source(chat_id="test:turn")
+            self.assertEqual(len(config.profile_routes), 1)
+
     async def test_two_occupied_rooms_and_independent_departure(self):
         a, b = self.worker('a'), self.worker('b')
         self.adapter._make_room_worker = Mock(side_effect=[a,b])

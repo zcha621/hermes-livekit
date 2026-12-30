@@ -137,7 +137,8 @@ class PrivateTransportTests(IsolatedAsyncioTestCase):
             def transcribe(path):
                 if isinstance(result, Exception): raise result
                 return result
-            with patch.dict(sys.modules, {'tools.transcription_tools': SimpleNamespace(transcribe_audio=transcribe)}):
+            with patch.dict(sys.modules, {'speech.transcription.transcriber': SimpleNamespace(transcribe_audio=transcribe),
+                                          'tools.transcription_tools': SimpleNamespace(transcribe_audio=transcribe)}):
                 await a._process_voice_input('owner', bytes(960), force_invoke=True, request_id='request')
             payload = json.loads(self.participant.publish_data.call_args.args[0])['payload']
             self.assertEqual(payload['reason'], reason)
@@ -154,6 +155,7 @@ class PrivateTransportTests(IsolatedAsyncioTestCase):
         def transcribe(path):
             a._room.remote_participants['owner'] = SimpleNamespace(identity='owner', metadata='{}')
             return {'transcript': 'Old private recording'}
-        with patch.dict(sys.modules, {'tools.transcription_tools': SimpleNamespace(transcribe_audio=transcribe)}):
+        with patch.dict(sys.modules, {'speech.transcription.transcriber': SimpleNamespace(transcribe_audio=transcribe),
+                                          'tools.transcription_tools': SimpleNamespace(transcribe_audio=transcribe)}):
             await a._process_voice_input('owner', bytes(960), request_id='old-request')
         self.participant.publish_data.assert_not_awaited()
