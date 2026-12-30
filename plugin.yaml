@@ -40,3 +40,12 @@ requires_env:
     description: "Your LiveKit Project API Secret"
     prompt: "LiveKit API Secret"
     password: true # Hides the input in the CLI UI
+
+python_dependencies:
+  - "livekit==1.1.10"
+  - "livekit-api==1.1.0"
+  - "numpy>=2,<3"
+  - "sqlalchemy>=2,<3"
+  - "pymysql>=1.1,<2"
+  - "redis>=6,<9"
+  - "pyyaml>=6,<7"

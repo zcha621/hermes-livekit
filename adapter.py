@@ -35,7 +35,7 @@ import time
 import uuid
 import wave
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Union
+from typing import Any, Callable, Dict, NamedTuple, Optional, Union
 
 try:
     from .context_tools import active_room, active_turn
@@ -509,6 +509,12 @@ def _pcm_to_wav(pcm_data: bytes, sample_rate: int, channels: int) -> bytes:
     return buf.getvalue()
 
 
+class _WalkingPlayback(NamedTuple):
+    key: tuple[str, str]
+    pcm: bytes
+    current: Callable[[], bool]
+
+
 class LiveKitAdapter(BasePlatformAdapter):
     """LiveKit voice adapter using WebRTC.
 
@@ -740,6 +746,8 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._is_playing = False
         self._playback_interrupt = asyncio.Event()
         self._speech_generation = 0
+        self._walking_request = None
+        self._walking_playing = None
         self._playback_lock = asyncio.Lock()
         self._conversation_update_lock = asyncio.Lock()
         self._stt_lock = asyncio.Lock()
@@ -4504,6 +4512,84 @@ class LiveKitAdapter(BasePlatformAdapter):
             return
         await self.handle_message(event)
 
+    # No free-form speech, coordinates, or destination text from the device.
+    # These lines use the same TTS profile and private audio track as a reply.
+    _WALKING_LINES = {
+        "Start": "Follow me. I'll wait whenever you stop.",
+        "Left": "Let's pause here. We'll turn left.",
+        "Right": "Let's pause here. We'll turn right.",
+        "Straight": "Let's pause here. We're going straight ahead.",
+        "Back": "Let's pause here. Our route turns back.",
+        "Check": "Let's pause here and check the next direction on your display.",
+        "Arrived": "We're near our destination. Let's look for the entrance.",
+    }
+
+    async def _handle_walking_cue(self, msg, identity):
+        room = self._room
+        rid, cue = msg.get("request_id"), msg.get("cue")
+        if (not room or not isinstance(rid, str) or not re.fullmatch(r"[0-9a-f]{32}", rid)
+                or not isinstance(cue, str) or identity not in self._private_owners()
+                or not self._can_bring_agent(identity)):
+            return
+        key = (identity, rid)
+        if cue == "Cancel":
+            if self._walking_request == key:
+                self._walking_request = None
+                if self._walking_playing == key:
+                    self._interrupt_playback(identity, explicit=True)
+            return
+        if cue not in self._WALKING_LINES or self._walking_request == key:
+            return
+
+        participant = room.remote_participants.get(identity)
+        scope = getattr(getattr(self, "gateway_runner", None), "_profile_scope_for_source", None)
+        generation = self._speech_generation
+        profile = self._room_agent_profile_slug
+
+        def current():
+            return (self._room is room and room.remote_participants.get(identity) is participant
+                    and identity in self._private_owners() and self._can_bring_agent(identity)
+                    and self._room_agent_profile_slug == profile)
+
+        def ready():
+            return (current() and not self._paused and not self._push_to_talk_sessions
+                    and self._agent_state == "idle"
+                    and generation == self._speech_generation)
+
+        played = False
+        try:
+            if self._walking_request or self._is_playing or not ready() or not callable(scope) or not self._audio_source:
+                return
+            self._walking_request = key
+            source = self.build_source(chat_id=self._source_chat_id(identity), chat_name=self._room_name,
+                                       chat_type="group", user_id=identity,
+                                       user_name=self._participant_display_name(identity))
+            if profile:
+                source.profile = profile
+            text = self._WALKING_LINES[cue]
+            with scope(source):
+                pcm = await asyncio.wait_for(asyncio.to_thread(self._synthesize_continuation, text), 7)
+            if not pcm or self._walking_request != key or not ready():
+                return
+            result = await self.play_tts(self._room_name, "", caption=text,
+                metadata={"_interim_send": True, "_livekit_transcript_recorded": True},
+                walking=_WalkingPlayback(key, pcm, ready))
+            played = bool(result.success and result.message_id and self._walking_request == key
+                          and generation == self._speech_generation)
+        except Exception:
+            logger.warning("[%s] Walking direction unavailable", self.name, exc_info=True)
+        finally:
+            if self._walking_request == key:
+                self._walking_request = None
+            if current():
+                packet = {"type": "agent:walking-cue", "payload": {
+                    "identity": identity, "request_id": rid, "accepted": played}}
+                try:
+                    await room.local_participant.publish_data(json.dumps(packet).encode(),
+                        reliable=True, destination_identities=[identity])
+                except Exception:
+                    logger.debug("[%s] Walking cue receipt unavailable", self.name)
+
     async def _handle_client_control(self, msg: Dict[str, Any], identity: str) -> None:
         """Handle reliable runtime controls from a connected client.
 
@@ -4520,7 +4606,9 @@ class LiveKitAdapter(BasePlatformAdapter):
             and invoke Hermes without requiring a spoken keyterm.
         """
         action = (msg.get("action") or "").strip().lower()
-        if action == "interaction-privacy":
+        if action == "walking-cue":
+            await self._handle_walking_cue(msg, identity)
+        elif action == "interaction-privacy":
             await self._handle_interaction_privacy(msg, identity)
         elif action == "pause" and self._can_bring_agent(identity):
             self._paused = True
@@ -5340,6 +5428,7 @@ class LiveKitAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         caption: Optional[str] = None,
+        *, walking: Optional[_WalkingPlayback] = None,
     ) -> SendResult:
         """Play TTS audio into the LiveKit room via the published audio track."""
         if _text_only_turn.get():
@@ -5374,6 +5463,8 @@ class LiveKitAdapter(BasePlatformAdapter):
         if not interim and not acknowledgement:
             self._finish_tool_acknowledgement_turn()
         async with self._playback_lock:
+            if walking and (self._walking_request != walking.key or not walking.current()):
+                return SendResult(success=False, error="Direction superseded")
             if speech_generation != self._speech_generation or self._push_to_talk_sessions:
                 return SendResult(success=True)
             update_generation = (metadata or {}).get("_livekit_update_generation")
@@ -5392,7 +5483,7 @@ class LiveKitAdapter(BasePlatformAdapter):
                 rest = verified[4] if verified and len(verified) > 4 and script == verified[1] else ""
                 if rest and not (notice or interim or acknowledgement):
                     continuation = asyncio.create_task(asyncio.to_thread(self._synthesize_continuation, rest))
-                pcm_data = await asyncio.to_thread(
+                pcm_data = walking.pcm if walking else await asyncio.to_thread(
                     self._decode_audio_to_pcm, audio_path
                 )
                 if not pcm_data:
@@ -5408,14 +5499,20 @@ class LiveKitAdapter(BasePlatformAdapter):
                 # tear down the room again mid-playback, which used to leave
                 # _audio_source None under the frame-push loop.
                 async with self._room_transition_lock:
-                    await self._ensure_connected_for_playback()
+                    # A local direction belongs only to the current occupancy.
+                    if not walking:
+                        await self._ensure_connected_for_playback()
                     if not self._room or not self._audio_source:
                         return SendResult(
                             success=False,
                             error="Not connected to room at playback time",
                         )
 
-                    await self._apply_output_permissions(self._output_shared())
+                    if walking:
+                        if self._walking_request != walking.key or not walking.current():
+                            return SendResult(success=False, error="Direction cancelled")
+                        self._walking_playing = walking.key
+                    await self._apply_output_permissions(False if walking else self._output_shared())
                     spoken_text = script
                     if spoken_text:
                         kind = (
@@ -5427,8 +5524,9 @@ class LiveKitAdapter(BasePlatformAdapter):
                             await self._record_agent_transcript(spoken_text, kind=kind)
                         if not notice and not interim:
                             self._last_spoken_source = source_text
-                    self._prepared_tts_source = ""
-                    self._prepared_tts_text = ""
+                    if not walking:
+                        self._prepared_tts_source = ""
+                        self._prepared_tts_text = ""
 
                     samples_per_frame = SAMPLE_RATE // 50  # 20ms frames
                     bytes_per_frame = samples_per_frame * NUM_CHANNELS * 2
@@ -5495,12 +5593,13 @@ class LiveKitAdapter(BasePlatformAdapter):
                 if continuation is not None:
                     continuation.cancel()
                     await asyncio.gather(continuation, return_exceptions=True)
+                self._walking_playing = None
                 self._is_playing = False
                 if not notice and not interim:
                     self._finish_invoked_turn(turn_generation)
                 await self._publish_agent_event("agent:speaking-stop")
                 if speaking_generation:
-                    if interim and self._agent_state_generation == speaking_generation:
+                    if interim and not walking and self._agent_state_generation == speaking_generation:
                         await self._set_agent_state("thinking")
                     else:
                         await self._finish_state_if_current(speaking_generation)

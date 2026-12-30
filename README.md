@@ -813,3 +813,18 @@ the Unity appearance service; they require privacy protocol version 1.
 
 The earlier text-chat note about replies being visible to the whole room is
 superseded by this default. Sharing is an explicit owner choice for new replies.
+
+### Private walking directions
+
+After the owner confirms a walking route, the Beam sends a hermes-control packet
+with type client:control, action walking-cue, a fresh 32-character lowercase hex
+request_id, and one cue from Start, Left, Right, Straight, Back, Check or Arrived.
+Cancel with the same request_id stops just that cue. No route geometry, destination,
+or arbitrary speech text is accepted. Only the authorized room owner can use this
+control, including in a shared meeting.
+
+The adapter renders the instruction in the current room agent's voice profile
+and plays it through the agent's private LiveKit track. These cues do not create
+chat turns or enter itinerary memory. The agent:walking-cue event goes back only
+to the requesting participant. Its accepted field indicates completed playout.
+A canceled, superseded or interrupted request cannot release a later stop.

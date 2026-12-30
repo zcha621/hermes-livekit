@@ -1,3 +1,6 @@
+import asyncio
+import contextlib
+import contextvars
 import base64
 import json
 from types import SimpleNamespace
@@ -15,6 +18,88 @@ class PrivateTransportTests(IsolatedAsyncioTestCase):
         self.adapter._apply_output_permissions = AsyncMock()
         self.adapter._interrupt_playback = Mock()
     def tearDown(self): mod.LIVE_ADAPTERS.discard(self.adapter)
+
+    def prepare_walk(self):
+        self.adapter._agent_state = "idle"
+        self.adapter._room_agent_profile_slug = "assigned-guide"
+        self.adapter._audio_source = SimpleNamespace(capture_frame=AsyncMock(), wait_for_playout=AsyncMock())
+        self.adapter._ensure_connected_for_playback = AsyncMock()
+        self.adapter._record_agent_transcript = AsyncMock()
+        profile = contextvars.ContextVar("profile", default=None)
+        @contextlib.contextmanager
+        def scope(source):
+            token = profile.set(source.profile)
+            try:
+                yield
+            finally:
+                profile.reset(token)
+        self.adapter.gateway_runner = SimpleNamespace(_profile_scope_for_source=scope,
+                                                      _profile_name_for_source=Mock(return_value="default"))
+        self.spoken = []
+        def synthesize(line):
+            self.spoken.append((profile.get(), line))
+            return bytes(1920)
+        self.adapter._synthesize_continuation = synthesize
+        return {"action": "walking-cue", "request_id": "a" * 32, "cue": "Right"}
+
+    async def test_walk_speaks_in_assigned_profile_and_waits_for_playout(self):
+        msg = self.prepare_walk()
+        released = asyncio.Event()
+        playing = asyncio.Event()
+        async def drain():
+            playing.set()
+            await released.wait()
+        self.adapter._audio_source.wait_for_playout.side_effect = drain
+        task = asyncio.create_task(self.adapter._handle_client_control(msg, "owner"))
+        await asyncio.wait_for(playing.wait(), 3)
+        self.assertFalse(task.done())
+        self.assertEqual(self.spoken, [("assigned-guide", "Let's pause here. We'll turn right.")])
+        self.adapter._audio_source.capture_frame.assert_awaited()
+        self.adapter._apply_output_permissions.assert_awaited_with(False)
+        self.adapter._record_agent_transcript.assert_not_awaited()
+        released.set()
+        await task
+        receipt = self.participant.publish_data.call_args
+        self.assertEqual(json.loads(receipt.args[0])["payload"], {
+            "identity": "owner", "request_id": msg["request_id"], "accepted": True})
+        self.assertEqual(receipt.kwargs["destination_identities"], ["owner"])
+        self.assertEqual(self.adapter._agent_state, "idle")
+
+    async def test_walk_never_plays_a_stale_room_or_profile(self):
+        msg = self.prepare_walk()
+        def switch_profile(line):
+            self.adapter._room_agent_profile_slug = "other-guide"
+            return bytes(1920)
+        self.adapter._synthesize_continuation = switch_profile
+        await self.adapter._handle_client_control(msg, "owner")
+        self.adapter._audio_source.capture_frame.assert_not_awaited()
+        self.participant.publish_data.assert_not_awaited()
+        self.assertIsNone(self.adapter._walking_request)
+
+    async def test_walk_rejects_guests_free_text_and_overlapping_speech(self):
+        msg = self.prepare_walk()
+        await self.adapter._handle_client_control(msg, "guest")
+        await self.adapter._handle_client_control(dict(msg, cue="Say anything"), "owner")
+        self.assertFalse(self.spoken)
+        self.participant.publish_data.assert_not_awaited()
+        self.adapter._agent_state = "speaking"
+        await self.adapter._handle_client_control(msg, "owner")
+        self.assertFalse(self.spoken)
+        self.assertFalse(json.loads(self.participant.publish_data.call_args.args[0])["payload"]["accepted"])
+
+    async def test_walk_cancels_in_flight_synthesis_without_interrupting_conversation(self):
+        msg = self.prepare_walk()
+        loop = asyncio.get_running_loop()
+        def cancel(line):
+            future = asyncio.run_coroutine_threadsafe(
+                self.adapter._handle_client_control(dict(msg, cue="Cancel"), "owner"), loop)
+            future.result(2)
+            return bytes(1920)
+        self.adapter._synthesize_continuation = cancel
+        await self.adapter._handle_client_control(msg, "owner")
+        self.adapter._audio_source.capture_frame.assert_not_awaited()
+        self.adapter._interrupt_playback.assert_not_called()
+        self.assertFalse(json.loads(self.participant.publish_data.call_args.args[0])["payload"]["accepted"])
 
     async def test_default_text_status_and_transcription_are_private(self):
         await self.adapter._send_interaction(b'secret', topic='hermes-chat')
