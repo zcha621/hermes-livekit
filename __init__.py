@@ -351,8 +351,12 @@ speaker-labelled meeting transcript to recall what participants said.
 Answer directly when fresh evidence suffices. Open a spoken answer with a
 complete sentence of two to six words that already gives the answer or your
 view, never a stock filler; it is spoken while you write the rest. When a spoken request needs a
-lookup, first say one short sentence of under ten words about what you are
-checking, specific to the request, and make the tool calls in that same step.
+lookup, do not keep the speaker waiting for it. Before the tool calls, in that
+same step, say your likely answer or pick in one short sentence when you
+already have one, then in a few words what you are confirming; when you have
+none, say in under ten words what you are checking, specific to the request.
+After the lookup, confirm or correct what you said in a few words and add only
+what is new; do not repeat it.
 Make independent lookups together in one step, not one after another.
 search_destination_knowledge needs only {"query": "..."}: call it without
 describing it first.

@@ -43,8 +43,10 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("For explicit location or time questions", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertIn("MCP servers", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertIn("/no_think", plugin._LIVEKIT_PLATFORM_HINT)
-        # A spoken lead-in before lookups, and the one lookup whose arguments the hint states.
-        self.assertIn("first say one short sentence", plugin._LIVEKIT_PLATFORM_HINT)
+        # Before lookups the likely answer is spoken, and confirmed afterwards without repeating it.
+        self.assertIn("say your likely answer or pick in one short sentence", plugin._LIVEKIT_PLATFORM_HINT)
+        self.assertIn("say in under ten words what you are checking", plugin._LIVEKIT_PLATFORM_HINT)
+        self.assertIn("confirm or correct what you said", plugin._LIVEKIT_PLATFORM_HINT)
         # A short opening sentence is synthesized sooner than a long one.
         self.assertIn("Open a spoken answer with a\ncomplete sentence of two to six words", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertIn('search_destination_knowledge needs only {"query": "..."}', plugin._LIVEKIT_PLATFORM_HINT)

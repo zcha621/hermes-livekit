@@ -68,6 +68,14 @@ for 0.2 seconds: a sentence said before a tool call is heard while the model
 is still writing the call, and a one-sentence reply does not wait for the end
 of the turn. Each passage is logged as agent speech when it starts.
 
+The platform prompt uses this for requests that need a lookup: before its
+tool calls the model says its likely answer in one short sentence when it
+already has one ("I'd pick the Art Gallery; let me check today's hours"),
+or else what it is checking, and after the lookup it confirms or corrects
+that without repeating it. The traveller then hears something useful about
+four seconds after the question instead of waiting 7 to 19 seconds for the
+lookups to finish.
+
 The final response stays authoritative. When Hermes delivers it, the adapter
 compares it with the sentences already committed to speech and speaks only
 the remainder. If the final text does not continue what was streamed, it is
