@@ -128,6 +128,13 @@ class MiddlewareContextTests(unittest.TestCase):
         self.assertEqual(len(logs.output), 1)
         self.assertIn("instructions paragraph 2 (2 of 6 parts): 'It is 10:01.'", logs.output[0])
         self.assertNotIn("tool", logs.output[0])
+        # The live context moves to the newest message on every turn; that is not reported.
+        moving = SimpleNamespace(text="Where next?", _livekit_live_context=CONTEXT, _livekit_text_only=True)
+        with self.assertNoLogs("gateway.platforms.livekit", level="INFO"):
+            for items in ([user("One")], [user("One"), user("Two")], [user("One"), user("Two"), user("Three")]):
+                result = self.call(adapter, moving, {"instructions": "You are Sarah.", "input": items},
+                                   session_id="s11", api_call_count=1)
+                self.assertEqual(developer_texts(result["request"]), [CONTEXT])
 
     def test_request_parts_follow_the_request(self):
         parts = speech_stream.request_parts({

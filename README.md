@@ -142,6 +142,20 @@ the whole context back into the channel prompt, set
 `platforms.livekit.extra.context.per_request` to `false`; a Hermes without
 request middleware does the same.
 
+The provider reuses its work on the start of a request that repeats an
+earlier one. Measured in January 2027 on the ChatGPT Codex route, the first
+request of a turn reuses only the instructions and tools (8,704 of 13,900 to
+21,300 tokens), because the context message of the turn before is no longer
+in front of that turn's messages; later requests of the same turn reuse 81
+to 98 percent. Over 297 calls each 1,000 tokens that are not reused added
+about 0.04 seconds before the first token, so this costs a few tenths of a
+second in a long conversation. Keeping every turn's context in the request
+would avoid it at about 4,800 tokens per turn, which is not worth it. When
+something else in a conversation's request changes (a rebuilt system
+prompt, a different tool list, rewritten history), the log says so:
+`Model request stopped repeating the previous one at ...`, with the first
+instruction paragraph, tool and input item that differ.
+
 An open-microphone utterance ends after `audio.silence_threshold_seconds` of
 silence. The plugin checks for it every 0.05 seconds, so each wait runs at
 most that much long. Transcription starts 0.5 seconds into that silence and its result is

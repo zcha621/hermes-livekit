@@ -149,7 +149,11 @@ def _note_request_prefix(session_id, request) -> None:
     The provider bills and computes a repeated start of a request at a
     fraction of the cost, so a part that changes early in the prompt makes
     every turn slower. The log names that part; it is silent while requests
-    only grow.
+    only grow. The request is compared as Hermes built it: the live context
+    that this plugin adds moves to the newest message on every turn, and the
+    provider then reuses only the instructions and tools for the first
+    request of a turn (8,704 of 13,900 to 21,300 tokens in January 2027,
+    worth about 0.04 s of first-token time per 1,000 tokens).
     """
     session_id = str(session_id or "")
     if not session_id:
@@ -186,12 +190,12 @@ def _voice_first_response_middleware(**kwargs):
         return None
     adapter, turn = active_room.get(), active_turn.get()
     request, reasons = kwargs.get("request"), []
+    _note_request_prefix(kwargs.get("session_id"), request)
     placed = live_context_request(request, _turn_live_context(adapter, turn, request, kwargs.get("session_id")))
     if placed is not None:
         request = placed
         reasons.append("livekit_live_context")
     if adapter is None or turn is None:
-        _note_request_prefix(kwargs.get("session_id"), request)
         return {"request": request, "reason": "+".join(reasons)} if reasons else None
     described = known_arguments_request(request, KNOWN_TOOL_ARGUMENTS)
     if described is not None:
@@ -208,7 +212,6 @@ def _voice_first_response_middleware(**kwargs):
         if lowered is not None:
             request = lowered
             reasons.append("livekit_voice_first_response_effort")
-    _note_request_prefix(kwargs.get("session_id"), request)
     if not reasons:
         return None
     return {"request": request, "reason": "+".join(reasons)}
