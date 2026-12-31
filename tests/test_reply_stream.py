@@ -32,6 +32,8 @@ class ReplyStreamTests(IsolatedAsyncioTestCase):
             source=SimpleNamespace(platform="livekit", chat_id="test-room"), text="Where should we walk?")
         self.enterContext(patch.object(mod, "_uses_kokoro", return_value=True))
         self.enterContext(patch.object(mod, "STREAM_REPLY_IDLE_SECONDS", 0.05))
+        # A pause in the stream speaks a closed sentence; these tests are about steady streams.
+        self.enterContext(patch.object(mod, "STREAM_REPLY_SETTLE_SECONDS", 60))
         self.synthesized = []
         def synthesize(text):
             self.synthesized.append(text)
@@ -236,6 +238,60 @@ class ReplyStreamTests(IsolatedAsyncioTestCase):
         self.assertTrue(scheduled)
         await self.spoken(1)
         self.assertEqual(seen, [self.event])
+
+
+class PausedStreamTests(IsolatedAsyncioTestCase):
+    """A closed sentence is spoken when the model stops writing text after it."""
+
+    feed, transcripts, spoken, quiet, finish = (
+        ReplyStreamTests.feed, ReplyStreamTests.transcripts, ReplyStreamTests.spoken,
+        ReplyStreamTests.quiet, ReplyStreamTests.finish)
+
+    def setUp(self):
+        ReplyStreamTests.setUp(self)
+        self.enterContext(patch.object(mod, "STREAM_REPLY_SETTLE_SECONDS", 0.02))
+
+    async def test_sentence_before_a_tool_call_is_spoken_while_the_model_still_writes_the_call(self):
+        self.worker._event_loop = asyncio.get_running_loop()
+        update = "I'll check which indoor spots are open today."
+        self.feed(update)
+        await self.spoken(1)
+        self.assertEqual(self.transcripts(), [update])
+        # The tool starts and Hermes delivers the same sentence as an interim update: not repeated.
+        self.worker.pause_reply_stream(self.event)
+        with patch.object(self.worker, "_speak_conversation_update", AsyncMock()) as speak:
+            await self.worker.send("test-room", update, metadata={"_interim_send": True})
+            await asyncio.sleep(0)
+        speak.assert_not_called()
+        await self.quiet()
+        self.feed(FULL, iteration=2)
+        await self.spoken(2)
+        await self.finish(FULL)
+        self.assertEqual(" ".join(self.transcripts()), f"{update} {FULL}")
+        self.assertEqual(self.received, [])
+
+    async def test_one_sentence_reply_is_spoken_when_its_text_ends(self):
+        self.feed("The museum opens at nine.")
+        await self.spoken(1)
+        await self.finish("The museum opens at nine.")
+        self.assertEqual(self.transcripts(), ["The museum opens at nine."])
+        self.assertEqual(self.synthesized, ["The museum opens at nine."])
+        self.assertEqual(self.received, [])
+
+    async def test_unfinished_text_waits_for_the_rest(self):
+        for text in ("The museum opens at", "Start from the car park at Mt.", "Sure."):
+            with self.subTest(text):
+                self.feed(text)
+                await asyncio.sleep(0.1)
+                self.assertEqual(self.synthesized, [])
+                self.event._livekit_reply_stream.splitter.flush()
+
+    async def test_a_tool_that_starts_first_leaves_the_sentence_to_the_interim_update(self):
+        self.worker._event_loop = asyncio.get_running_loop()
+        self.feed("I'll check which indoor spots are open today.")
+        self.worker.pause_reply_stream(self.event)
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.synthesized, [])
 
 
 class ImmediateSynthesisReplyStreamTests(ReplyStreamTests):

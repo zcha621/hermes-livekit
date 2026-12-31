@@ -225,3 +225,23 @@ class KnownToolArgumentsTests(unittest.TestCase):
         self.assertIsNone(mod.known_arguments_request({"tools": self.tools("responses")}, {}))
         self.assertIsNone(mod.known_arguments_request({"messages": []}, self.KNOWN))
         self.assertIsNone(mod.known_arguments_request(None, self.KNOWN))
+
+
+class CompleteSentenceTests(unittest.TestCase):
+    def pending(self, text):
+        stream = mod.SentenceStream()
+        self.assertEqual(stream.feed(text), [])
+        return stream
+
+    def test_closed_sentence_is_taken_once(self):
+        stream = self.pending("I'll check the ferry times.")
+        self.assertEqual(stream.take_complete(), "I'll check the ferry times.")
+        self.assertEqual(stream.take_complete(), "")
+        self.assertEqual(stream.flush(), "")
+        self.assertEqual(self.pending('She said "go now!" ').take_complete(), 'She said "go now!"')
+
+    def test_text_that_may_continue_is_left_pending(self):
+        for text in ("I'll check the ferry", "Sure.", "Start from the car park at Mt.", "Here are the options: 1."):
+            stream = self.pending(text)
+            self.assertEqual(stream.take_complete(), "", text)
+            self.assertEqual(stream.flush(), text)

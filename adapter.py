@@ -156,6 +156,9 @@ DEFAULT_STANDALONE_WAKE_FOLLOWUP_SECONDS = 5.0
 # one passage, and a turn's sentence worker never outlives this bound.
 DEFAULT_FIRST_RESPONSE_EFFORT = "low"
 STREAM_REPLY_IDLE_SECONDS = 3.0
+# A closed sentence is spoken when the model writes no more text for this long:
+# it has moved on to a tool call, or the reply has ended.
+STREAM_REPLY_SETTLE_SECONDS = 0.35
 STREAM_PASSAGE_MIN_LIMIT = 120
 # Transcription of an open-microphone utterance starts after this much silence,
 # before the silence threshold confirms that the speaker has finished.
@@ -564,6 +567,8 @@ class _ReplyStream:
         self.spoken: Dict[Any, list[str]] = {}       # committed to synthesis, per model response
         self.played: Dict[Any, list[str]] = {}       # reached the room, per model response
         self.passage_chars = 0     # length of the passage last sent to synthesis
+        self.deltas = 0            # text deltas received, to notice a pause in the stream
+        self.settle: Optional[asyncio.TimerHandle] = None
         self.ready: asyncio.Queue = asyncio.Queue()
         self.wake = asyncio.Event()
         self.busy = False
@@ -598,16 +603,44 @@ class _ReplyStream:
         if self.muted:
             return
         for raw in self.splitter.feed(delta):
-            text = speakable(raw)
-            if is_unsafe(raw) or _meeting_output_text(raw) != raw or _meeting_output_text(text) != text:
-                self.muted = True
+            if not self._accept(iteration, raw):
                 return
-            if re.search(r"\w", text):
-                self.sentences.append((iteration, text))
+        self._speak_sentences()
+        self.deltas += 1
+        if self.settle is not None:
+            self.settle.cancel()
+        self.settle = asyncio.get_running_loop().call_later(
+            STREAM_REPLY_SETTLE_SECONDS, self._settled, iteration, self.deltas)
+
+    def _accept(self, iteration: Any, raw: str) -> bool:
+        """Queue one sentence for speech; markup or reasoning mutes the rest of the response."""
+        text = speakable(raw)
+        if is_unsafe(raw) or _meeting_output_text(raw) != raw or _meeting_output_text(text) != text:
+            self.muted = True
+            return False
+        if re.search(r"\w", text):
+            self.sentences.append((iteration, text))
+        return True
+
+    def _speak_sentences(self) -> None:
         if self.sentences:
             self.wake.set()
             if self.synthesis is None:
                 self.synthesis = asyncio.create_task(self._synthesize())
+
+    def _settled(self, iteration: Any, deltas: int) -> None:
+        """The model paused after a closed sentence: speak it without waiting for more text.
+
+        A sentence said before a tool call would otherwise wait for the whole
+        model call, and a one-sentence reply for the end of the turn.
+        """
+        self.settle = None
+        if (deltas != self.deltas or iteration != self.iteration or self.final or self.stopped
+                or self.muted or self.hold or self.generation != self.worker._speech_generation):
+            return
+        raw = self.splitter.take_complete()
+        if raw and self._accept(iteration, raw):
+            self._speak_sentences()
 
     def mute(self, iteration: Any) -> None:
         """Leave the rest of this model response to the final path."""
@@ -804,6 +837,9 @@ class _ReplyStream:
     async def close(self) -> None:
         """Stop streaming; a passage that is already playing finishes."""
         self.resolved = True
+        if self.settle is not None:
+            self.settle.cancel()
+            self.settle = None
         if not self.final:
             self.stopped = self.discarded = True
             self.sentences.clear()

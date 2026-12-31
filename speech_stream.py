@@ -30,6 +30,7 @@ _LIST_NUMBER_RE = re.compile(r"(?:^|\s)\d{1,2}\.$")
 _SENTENCE_END_RE = re.compile(r"[.!?…]+[\"'”’)\]]*(\s+)(?=\S)")
 _CLAUSE_END_RE = re.compile(r"[,;:—–](\s+)(?=\S)")
 _LINE_END_RE = re.compile(r"[ \t]*\n\s*(?=\S)")
+_SENTENCE_CLOSED_RE = re.compile(r"[.!?…]+[\"'”’)\]]*$")
 # Material the final-reply sanitizer handles with whole-text rules. Seeing any
 # of it stops streaming for the reply; the complete text is spoken afterwards.
 _UNSAFE_RE = re.compile(r"```|<|>|\bMEDIA:")
@@ -84,6 +85,19 @@ class SentenceStream:
     def flush(self) -> str:
         tail, self._pending = self._pending.strip(), ""
         return tail
+
+    def take_complete(self) -> str:
+        """The pending text when it reads as a whole sentence, else ``""``.
+
+        For a model that has stopped writing text: a sentence it closed is ready
+        to speak although nothing follows it yet.
+        """
+        text = self._pending.strip()
+        if (len(text) < SENTENCE_MIN_CHARS or not _SENTENCE_CLOSED_RE.search(text)
+                or _ABBREVIATION_RE.search(text.rstrip("\"'”’)]")) or _LIST_NUMBER_RE.search(text)):
+            return ""
+        self._pending, self._first = "", False
+        return text
 
     def _boundary(self) -> Optional[tuple[int, int]]:
         """Earliest usable (end of sentence, start of the next) in the pending text."""
