@@ -149,6 +149,28 @@ class SentenceStream:
         return min(candidates) if candidates else None
 
 
+def split_long_passage(text: str, limit: int) -> tuple[str, str]:
+    """Cut ``text`` at its last clause or phrase pause within ``limit`` characters.
+
+    Returns ``(head, rest)``. ``rest`` is ``""`` when the text fits or has no
+    pause that leaves both parts worth saying.
+    """
+    text = str(text or "").strip()
+    if len(text) <= limit:
+        return text, ""
+    for pattern in (_CLAUSE_END_RE, _PHRASE_START_RE):
+        cut = None
+        for match in pattern.finditer(text):
+            if match.start(1) > limit:
+                break
+            if (len(text[:match.start(1)].strip()) >= FIRST_CLAUSE_MIN_CHARS
+                    and len(text) - match.end() >= FIRST_PHRASE_TAIL_CHARS):
+                cut = match
+        if cut is not None:
+            return text[:cut.start(1)].strip(), text[cut.end():].strip()
+    return text, ""
+
+
 def split_passages(text: str, limit: int = CHUNK_MAX_CHARS) -> list[str]:
     """Split finished text at sentence ends into passages of at most ``limit``."""
     stream = SentenceStream(first_clause=False)

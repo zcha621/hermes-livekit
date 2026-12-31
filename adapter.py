@@ -44,11 +44,13 @@ try:
     from .context_budget import bounded_json, excerpt, map_evidence, transcript_evidence
     from .service_access import MeetingServiceAccess, meeting_service_method, room_service_call, service_env as _service_getenv
     from .speech_stream import (
-        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, remaining_after, speakable, split_passages,
+        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, remaining_after, speakable, split_long_passage,
+        split_passages,
     )
 except ImportError:
     from speech_stream import (
-        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, remaining_after, speakable, split_passages,
+        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, remaining_after, speakable, split_long_passage,
+        split_passages,
     )
     from context_tools import active_room, active_turn
     from itinerary_context import load_workspace, planning_prompt
@@ -164,6 +166,8 @@ STREAM_PASSAGE_MIN_LIMIT = 120
 # slow: replies then open with a shorter phrase when the sentence has no pause.
 SLOW_SYNTHESIS_SECONDS = 1.0
 SLOW_SYNTHESIS_REFERENCE_CHARS = 80
+# A slow synthesizer still gets passages of at least this length.
+SLOW_PASSAGE_MIN_CHARS = 60
 # Transcription of an open-microphone utterance starts after this much silence,
 # before the silence threshold confirms that the speaker has finished.
 EARLY_TRANSCRIPT_SILENCE_SECONDS = 0.3
@@ -571,6 +575,7 @@ class _ReplyStream:
         self.spoken: Dict[Any, list[str]] = {}       # committed to synthesis, per model response
         self.played: Dict[Any, list[str]] = {}       # reached the room, per model response
         self.passage_chars = 0     # length of the passage last sent to synthesis
+        self.passage_seconds = 0.0  # how long that passage plays
         self.deltas = 0            # text deltas received, to notice a pause in the stream
         self.settle: Optional[asyncio.TimerHandle] = None
         self.ready: asyncio.Queue = asyncio.Queue()
@@ -696,9 +701,18 @@ class _ReplyStream:
                 # completed while the synthesizer was busy. A passage may be about twice
                 # as long as the one before it: synthesis then finishes while that one plays.
                 limit = min(CHUNK_MAX_CHARS, max(STREAM_PASSAGE_MIN_LIMIT, 2 * self.passage_chars))
+                # A slow synthesizer gets no more than it can finish while the passage
+                # before plays; a longer sentence is cut at a pause and continues next.
+                slow = bool(self.spoken) and worker.slow_synthesis()
+                if slow:
+                    limit = min(limit, worker.passage_budget(self.passage_seconds))
                 while (self.spoken and self.sentences and self.sentences[0][0] == iteration
                        and len(text) + 1 + len(self.sentences[0][1]) <= limit):
                     text += " " + self.sentences.pop(0)[1]
+                if slow:
+                    text, rest = split_long_passage(text, limit)
+                    if rest:
+                        self.sentences.insert(0, (iteration, rest))
                 self.passage_chars = len(text)
                 if not self.spoken:
                     worker._tool_ack_pending = False
@@ -714,6 +728,7 @@ class _ReplyStream:
                     self.busy = False
                 if pcm:
                     worker.note_synthesis(len(text), time.monotonic() - started)
+                    self.passage_seconds = len(pcm) / (SAMPLE_RATE * NUM_CHANNELS * 2)
                 if self.stopped:
                     return
                 if not pcm:
@@ -3200,6 +3215,13 @@ class LiveKitAdapter(BasePlatformAdapter):
         rate = max(0.0, float(seconds)) / max(1, int(chars))
         previous = self._synthesis_char_seconds
         self._synthesis_char_seconds = rate if previous is None else (previous + rate) / 2
+
+    def passage_budget(self, seconds: float) -> int:
+        """Characters a slow synthesizer can finish while ``seconds`` of speech play."""
+        rate = self._synthesis_char_seconds or 0.0
+        if rate <= 0:
+            return CHUNK_MAX_CHARS
+        return max(SLOW_PASSAGE_MIN_CHARS, int(max(0.0, float(seconds)) / rate))
 
     def slow_synthesis(self) -> bool:
         """Whether recent synthesis was slow enough to open replies with a phrase."""

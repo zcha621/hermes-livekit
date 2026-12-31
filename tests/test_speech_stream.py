@@ -299,6 +299,31 @@ class PhraseOpeningTests(unittest.TestCase):
                         first_phrase=True)[0][0], "If the rain holds off this afternoon,")
 
 
+class LongPassageTests(unittest.TestCase):
+    LONG = ("It is an easy, roughly twenty-minute stroll, and I like how the harbour views give way "
+            "to the lively bars and playgrounds of Wynyard Quarter.")
+
+    def test_a_long_sentence_is_cut_at_its_last_pause_within_the_limit(self):
+        self.assertEqual(mod.split_long_passage(self.LONG, 90), (
+            "It is an easy, roughly twenty-minute stroll,",
+            "and I like how the harbour views give way to the lively bars and playgrounds of Wynyard Quarter."))
+        head, rest = mod.split_long_passage(self.LONG, 300)
+        self.assertEqual((head, rest), (self.LONG, ""))
+        # Without a clause mark in reach, a phrase boundary serves.
+        plain = "Try the easy waterfront stroll from the Ferry Building through the Viaduct Harbour to Wynyard Quarter."
+        self.assertEqual(mod.split_long_passage(plain, 60), (
+            "Try the easy waterfront stroll from the Ferry Building",
+            "through the Viaduct Harbour to Wynyard Quarter."))
+
+    def test_text_without_a_usable_pause_stays_whole(self):
+        for text in (
+            "Supercalifragilistic walks of considerable length await every visitor to this remarkable harbour city.",
+            "Yes, the museum is open today and tomorrow and every other day of this week for all visitors.",  # head too short
+            "The museum is open today and tomorrow and every other day of this week for all visitors, yes.",  # tail too short
+        ):
+            self.assertEqual(mod.split_long_passage(text, 60), (text, ""), text)
+
+
 class CompleteSentenceTests(unittest.TestCase):
     def pending(self, text):
         stream = mod.SentenceStream()

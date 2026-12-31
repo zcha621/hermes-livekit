@@ -116,6 +116,23 @@ class ReplyStreamTests(IsolatedAsyncioTestCase):
         worker._phrase_openings = False
         self.assertFalse(worker.slow_synthesis())
 
+    async def test_slow_synthesis_cuts_a_sentence_it_could_not_finish_in_time(self):
+        worker = self.worker
+        worker.note_synthesis(100, 2.5)                       # 25 ms per character
+        self.assertEqual(worker.passage_budget(2.0), 80)
+        self.assertEqual(worker.passage_budget(0.5), mod.SLOW_PASSAGE_MIN_CHARS)
+        long = ("It is an easy, roughly twenty-minute stroll, and I like how the harbour views give way "
+                "to the lively bars and playgrounds of Wynyard Quarter.")
+        with patch.object(worker, "note_synthesis"):
+            self.feed(f"{S1} {long} And")
+            await self.spoken(1)
+            reply = f"{S1} {long} And that is the plan."
+            await self.finish(reply)
+            await self.quiet()
+        passages = self.transcripts()
+        self.assertEqual(passages[:2], [S1, "It is an easy, roughly twenty-minute stroll,"])
+        self.assertEqual(" ".join(passages), reply)
+
     async def test_passages_arriving_together_share_one_speaking_session(self):
         release = asyncio.Event()
         async def hold(frame):
