@@ -145,12 +145,15 @@ request middleware does the same.
 The provider reuses its work on the start of a request that repeats an
 earlier one. Measured in January 2027 on the ChatGPT Codex route, the first
 request of a turn reuses only the instructions and tools (8,704 of 13,900 to
-21,300 tokens), because the context message of the turn before is no longer
-in front of that turn's messages; later requests of the same turn reuse 81
-to 98 percent. Over 297 calls each 1,000 tokens that are not reused added
-about 0.04 seconds before the first token, so this costs a few tenths of a
-second in a long conversation. Keeping every turn's context in the request
-would avoid it at about 4,800 tokens per turn, which is not worth it. When
+21,300 tokens), although the history before it also repeats; later requests
+of the same turn reuse 81 to 98 percent. The likely reason, not confirmed,
+is that the provider reuses history only for a request that continues an
+earlier one in full, and the context message of the turn before is no
+longer where it was. Over 297 calls each 1,000 tokens that are not reused
+added about 0.04 seconds before the first token, so this costs a few tenths
+of a second in a long conversation. Keeping every turn's context in the
+request would avoid it at about 4,800 tokens per turn, which is not worth
+it. When
 something else in a conversation's request changes (a rebuilt system
 prompt, a different tool list, rewritten history), the log says so:
 `Model request stopped repeating the previous one at ...`, with the first

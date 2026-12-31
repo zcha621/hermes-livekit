@@ -2942,8 +2942,9 @@ class LiveKitAdapter(BasePlatformAdapter):
             "Use tools silently and explain their useful findings in ordinary language. "
             # This text sits beside the request, where "silently" would otherwise
             # outweigh the standing instruction to say a lead-in before a lookup.
-            "The one exception: before the first lookup of a spoken request, say one short "
-            "sentence about what you are checking, in the same step as the tool calls. "
+            # It is conditional so that it does not suggest a lookup by itself.
+            "The one exception, only when a spoken request needs a lookup: say one short "
+            "sentence about what you are checking before the tool calls, in the same step. "
             + self._room_evidence()
             + self._mcp_identifier_context(identity)
         )

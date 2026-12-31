@@ -150,10 +150,10 @@ def _note_request_prefix(session_id, request) -> None:
     fraction of the cost, so a part that changes early in the prompt makes
     every turn slower. The log names that part; it is silent while requests
     only grow. The request is compared as Hermes built it: the live context
-    that this plugin adds moves to the newest message on every turn, and the
-    provider then reuses only the instructions and tools for the first
-    request of a turn (8,704 of 13,900 to 21,300 tokens in January 2027,
-    worth about 0.04 s of first-token time per 1,000 tokens).
+    that this plugin adds moves to the newest message on every turn. The
+    provider reuses only the instructions and tools for the first request of
+    a turn (8,704 of 13,900 to 21,300 tokens in January 2027, about 0.04 s
+    of first-token time per 1,000 tokens), probably for that reason.
     """
     session_id = str(session_id or "")
     if not session_id:
