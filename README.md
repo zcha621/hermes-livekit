@@ -91,6 +91,12 @@ before it plays (at least 60 characters); a longer sentence is cut at its
 last comma, dash or phrase within that length. A fast synthesizer keeps
 sentences whole.
 `platforms.livekit.extra.audio.phrase_openings: false` turns this off.
+
+Streamed passages, spoken updates and the tool-start phrase are requested
+from the local Kokoro server as WAV and brought to the room's 48 kHz in
+process. The MP3 round trip they replace started ffmpeg twice per passage
+(an encoder in the speech server, a decoder here). Other providers and the
+final-reply path still go through ffmpeg.
 Registering the stream hook makes Hermes request streamed model responses on
 every platform of this gateway.
 

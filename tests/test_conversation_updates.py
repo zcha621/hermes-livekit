@@ -175,7 +175,7 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
             await self.worker._speak_conversation_update('Still checking.', generation)
             self.assertTrue(finished.is_set())
             play.assert_not_awaited()
-            self.assertEqual(list(Path(directory).rglob('*.mp3')), [])
+            self.assertEqual([path for path in Path(directory).rglob('*') if path.is_file()], [])
 
     async def test_interim_audio_returns_to_thinking_without_finishing_task(self):
         self.worker._audio_source = SimpleNamespace(capture_frame=AsyncMock())

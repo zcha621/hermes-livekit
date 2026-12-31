@@ -548,6 +548,39 @@ def _pcm_to_wav(pcm_data: bytes, sample_rate: int, channels: int) -> bytes:
     return buf.getvalue()
 
 
+def _wav_to_room_pcm(audio_path: str) -> Optional[bytes]:
+    """Read a 16-bit WAV file as PCM at the room's rate, without starting ffmpeg.
+
+    Returns ``None`` for anything else (another format, another sample width, a
+    rate the room's rate is not a whole multiple of); ffmpeg then decodes it.
+    """
+    try:
+        import numpy as np
+        with wave.open(audio_path, "rb") as source:
+            channels, width, rate = source.getnchannels(), source.getsampwidth(), source.getframerate()
+            frames = source.readframes(source.getnframes())
+        if width != 2 or channels < 1 or rate <= 0 or SAMPLE_RATE % rate:
+            return None
+        samples = np.frombuffer(frames, dtype="<i2").astype(np.float32)
+        if channels > 1:
+            samples = samples[: len(samples) // channels * channels].reshape(-1, channels).mean(axis=1)
+        factor = SAMPLE_RATE // rate
+        if factor > 1 and len(samples):
+            # Interpolate: insert zeros, then keep only what the source could contain.
+            stuffed = np.zeros(len(samples) * factor, dtype=np.float32)
+            stuffed[::factor] = samples
+            taps = 32 * factor - 1
+            position = np.arange(taps) - (taps - 1) / 2
+            kernel = np.sinc(position / factor) * np.hamming(taps)
+            samples = np.convolve(stuffed, (kernel * factor / kernel.sum()).astype(np.float32), mode="same")
+        mono = np.clip(np.rint(samples), -32768, 32767).astype("<i2")
+        if NUM_CHANNELS > 1:
+            mono = np.repeat(mono, NUM_CHANNELS)
+        return mono.tobytes()
+    except Exception:
+        return None
+
+
 class _WalkingPlayback(NamedTuple):
     key: tuple[str, str]
     pcm: bytes
@@ -3166,7 +3199,9 @@ class LiveKitAdapter(BasePlatformAdapter):
                 return
             directory = os.path.join(tempfile.gettempdir(), "hermes_livekit")
             os.makedirs(directory, exist_ok=True)
-            output_path = os.path.join(directory, f"update_{uuid.uuid4().hex}.mp3")
+            # The local Kokoro server returns WAV without an encoding step.
+            suffix = "wav" if await asyncio.to_thread(_uses_kokoro) else "mp3"
+            output_path = os.path.join(directory, f"update_{uuid.uuid4().hex}.{suffix}")
             result = json.loads(await asyncio.to_thread(
                 text_to_speech_tool, text=text, output_path=output_path,
             ))
@@ -5942,7 +5977,8 @@ class LiveKitAdapter(BasePlatformAdapter):
         try:
             from tools.tts_tool import text_to_speech_tool
             with tempfile.TemporaryDirectory(prefix="mira-speech-") as folder:
-                path = os.path.join(folder, "continuation.mp3")
+                # WAV: the speech server skips its encoder and no decoder is started here.
+                path = os.path.join(folder, "continuation.wav")
                 result = json.loads(text_to_speech_tool(text=script, output_path=path))
                 if result.get("success", True) and os.path.isfile(path):
                     return self._decode_audio_to_pcm(path)
@@ -6225,7 +6261,11 @@ class LiveKitAdapter(BasePlatformAdapter):
 
     @staticmethod
     def _decode_audio_to_pcm(audio_path: str) -> Optional[bytes]:
-        """Decode an audio file to raw 16-bit PCM using ffmpeg."""
+        """Decode an audio file to raw 16-bit PCM: WAV in process, anything else with ffmpeg."""
+        if str(audio_path).lower().endswith(".wav"):
+            pcm = _wav_to_room_pcm(audio_path)
+            if pcm is not None:
+                return pcm
         try:
             result = subprocess.run(
                 [
