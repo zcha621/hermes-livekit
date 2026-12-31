@@ -971,6 +971,9 @@ class LiveKitAdapter(BasePlatformAdapter):
             str(topic).strip() for topic in topics if str(topic).strip()
         ) if isinstance(topics, (list, tuple)) else DEFAULT_IMAGE_STREAM_TOPICS
         self._ack_enabled = self._config_bool(ack_config.get("enabled"), False)
+        # One phrase when a spoken turn starts a tool before the agent has said
+        # anything. Unlike ``enabled`` it never speaks on a timer.
+        self._tool_cue_enabled = self._config_bool(ack_config.get("tool_start"), True)
         self._ack_delay_seconds = self._nonnegative_float(ack_config.get("delay_seconds"), 2.0)
         phrases = ack_config.get("phrases", DEFAULT_ACK_PHRASES)
         if isinstance(phrases, str):
@@ -979,7 +982,7 @@ class LiveKitAdapter(BasePlatformAdapter):
             str(phrase).strip() for phrase in phrases if str(phrase).strip()
         ) if isinstance(phrases, (list, tuple)) else DEFAULT_ACK_PHRASES
         if not self._ack_phrases:
-            self._ack_enabled = False
+            self._ack_enabled = self._tool_cue_enabled = False
 
         keyterms = invocation_config.get("keyterms", DEFAULT_INVOCATION_KEYTERMS)
         if isinstance(keyterms, str):
@@ -1127,6 +1130,8 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._tool_ack_generation = 0
         self._turn_ack_timer: Optional[asyncio.Task] = None
         self._tool_ack_pending = False
+        self._tool_cue_turn = False    # the current turn is spoken and may get the tool-start phrase
+        self._tool_ack_turn: Any = None
         self._tool_ack_session_id = ""
         self._tool_ack_tasks: set[asyncio.Task] = set()
         self._tool_ack_audio_paths: Dict[str, str] = {}
@@ -3050,11 +3055,16 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._cancel_turn_ack_timer()
         self._event_loop = asyncio.get_running_loop()
         self._tool_ack_generation += 1
-        self._tool_ack_pending = (self._ack_enabled
-                                  and not getattr(active_turn.get(), "_livekit_map_reminder", False))
+        turn = active_turn.get()
+        reminder = getattr(turn, "_livekit_map_reminder", False)
+        self._tool_ack_turn = turn
+        self._tool_cue_turn = bool(
+            self._tool_cue_enabled and turn is not None and not reminder
+            and not getattr(turn, "_livekit_text_only", False) and not _text_only_turn.get())
+        self._tool_ack_pending = (self._ack_enabled and not reminder) or self._tool_cue_turn
         self._conversation_update_seen = False
         self._tool_ack_session_id = ""
-        if self._tool_ack_pending:
+        if self._ack_enabled and self._tool_ack_pending:
             self._turn_ack_timer = asyncio.create_task(
                 self._acknowledge_slow_turn(self._tool_ack_generation))
 
@@ -3087,9 +3097,13 @@ class LiveKitAdapter(BasePlatformAdapter):
         Hermes tool hooks may execute on a worker thread. The actual TTS and
         LiveKit work is therefore handed back to the adapter's event loop.
         """
-        if not self._tool_ack_pending or not self._ack_enabled:
+        if not self._tool_ack_pending or not self._tool_ack_allowed():
             return False
         if self._tool_ack_session_id and str(session_id or "") != self._tool_ack_session_id:
+            return False
+        if self._model_spoke_this_turn():
+            # The model wrote its own lead-in; that is spoken instead.
+            self._tool_ack_pending = False
             return False
         loop = self._event_loop
         if loop is None or not loop.is_running() or self._room is None:
@@ -3115,13 +3129,22 @@ class LiveKitAdapter(BasePlatformAdapter):
 
     async def _play_tool_acknowledgement(self, generation: int) -> None:
         """Speak one short phrase only while the originating turn is active."""
-        if (not self._ack_enabled or generation != self._tool_ack_generation
-                or not self._running or getattr(self, "_conversation_update_seen", False)):
+        if (not self._tool_ack_allowed() or generation != self._tool_ack_generation
+                or not self._running or getattr(self, "_conversation_update_seen", False)
+                or self._model_spoke_this_turn()):
             return
         await self.send(
             self._room_name, random.choice(self._ack_phrases),
             metadata={"_interim_send": True, "tool_acknowledgement": True},
         )
+
+    def _tool_ack_allowed(self) -> bool:
+        return bool(self._ack_enabled or self._tool_cue_turn)
+
+    def _model_spoke_this_turn(self) -> bool:
+        """Whether the turn's streamed reply already holds text from the model."""
+        reply = getattr(self._tool_ack_turn, "_livekit_reply_stream", None)
+        return bool(reply is not None and (reply.deltas or reply.spoken or reply.sentences))
 
     async def _speak_conversation_update(self, text: str, generation: int) -> None:
         # Preserve conversational order even when synthesis latency varies.
@@ -3236,6 +3259,8 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._cancel_turn_ack_timer()
         self._tool_ack_generation += 1
         self._tool_ack_pending = False
+        self._tool_cue_turn = False
+        self._tool_ack_turn = None
         self._tool_ack_session_id = ""
 
     def _should_auto_tts_for_chat(self, chat_id: str) -> bool:
@@ -5833,7 +5858,7 @@ class LiveKitAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="Not connected to room")
 
         if ((metadata or {}).get("non_conversational")
-                or ((metadata or {}).get("tool_acknowledgement") and not self._ack_enabled)):
+                or ((metadata or {}).get("tool_acknowledgement") and not self._tool_ack_allowed())):
             return SendResult(success=True)
         interim = bool((metadata or {}).get("_interim_send"))
         original_content = content
@@ -5961,7 +5986,7 @@ class LiveKitAdapter(BasePlatformAdapter):
         notice = (metadata or {}).get("non_conversational")
         interim = bool((metadata or {}).get("_interim_send"))
         acknowledgement = (metadata or {}).get("tool_acknowledgement")
-        if acknowledgement and not self._ack_enabled:
+        if acknowledgement and not self._tool_ack_allowed():
             return SendResult(success=True)
         verified = _runner_voice_script.get()
         if verified is not None and verified[0] is not self:

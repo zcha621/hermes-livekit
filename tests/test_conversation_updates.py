@@ -38,6 +38,59 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
             self.worker._record_agent_transcript.assert_not_awaited()
             speak.assert_not_awaited()
 
+    async def test_spoken_turn_that_starts_a_tool_in_silence_gets_one_phrase_without_a_timer(self):
+        worker = self.worker
+        worker._ack_enabled = False
+        turn = SimpleNamespace(_livekit_text_only=False)
+        token = mod.active_turn.set(turn)
+        self.addCleanup(mod.active_turn.reset, token)
+        worker._arm_tool_acknowledgement()
+        self.assertIsNone(worker._turn_ack_timer)                 # nothing is said on a timer
+        self.assertTrue(worker.schedule_tool_acknowledgement())
+        self.assertFalse(worker.schedule_tool_acknowledgement())  # only the first tool
+        with patch.object(worker, '_speak_conversation_update', AsyncMock()) as speak:
+            await asyncio.sleep(0)
+            await asyncio.gather(*list(worker._tool_ack_tasks))
+            self.assertEqual(self.publish.await_count, 1)
+            self.assertIn(self.publish.call_args.args[0].decode(), mod.DEFAULT_ACK_PHRASES)
+            speak.assert_called_once()
+        # The phrase belongs to its turn: afterwards nothing more is said.
+        generation = worker._tool_ack_generation
+        worker._finish_tool_acknowledgement_turn()
+        await worker._play_tool_acknowledgement(generation)
+        self.assertEqual(self.publish.await_count, 1)
+
+    async def test_tool_start_phrase_is_skipped_when_it_is_not_wanted(self):
+        worker = self.worker
+        worker._ack_enabled = False
+
+        def armed(turn, **settings):
+            for name, value in settings.items():
+                setattr(worker, name, value)
+            token = mod.active_turn.set(turn)
+            try:
+                worker._arm_tool_acknowledgement()
+                return worker.schedule_tool_acknowledgement()
+            finally:
+                mod.active_turn.reset(token)
+                worker._finish_tool_acknowledgement_turn()
+
+        spoken = lambda **extra: SimpleNamespace(_livekit_text_only=False, **extra)
+        self.assertTrue(armed(spoken()))
+        self.assertFalse(armed(SimpleNamespace(_livekit_text_only=True)))            # typed chat
+        self.assertFalse(armed(spoken(_livekit_map_reminder=True)))
+        # The model already wrote a lead-in, which is spoken instead.
+        for stream in (dict(deltas=3, spoken={}, sentences=[]), dict(deltas=0, spoken={1: ["Checking."]}, sentences=[])):
+            self.assertFalse(armed(spoken(_livekit_reply_stream=SimpleNamespace(**stream))))
+        self.assertTrue(armed(spoken(_livekit_reply_stream=SimpleNamespace(deltas=0, spoken={}, sentences=[]))))
+        self.assertFalse(armed(spoken(), _tool_cue_enabled=False))
+        self.publish.assert_not_awaited()
+
+    def test_tool_start_setting_is_read_from_the_configuration(self):
+        self.assertTrue(make_adapter()._tool_cue_enabled)
+        self.assertFalse(make_adapter({"acknowledgements": {"tool_start": False}})._tool_cue_enabled)
+        self.assertFalse(make_adapter({"acknowledgements": {"phrases": []}})._tool_cue_enabled)
+
     async def test_typed_progress_arrives_before_blocked_tool_finishes_then_final(self):
         release = asyncio.Event()
         tool = asyncio.create_task(release.wait())

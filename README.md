@@ -362,8 +362,13 @@ tool, and child-agent work regardless of the configured busy-input mode.
 ## Low-latency voice path
 
 Conversation updates are enabled. Hermes can send a short natural acknowledgement
-before tools and useful updates between steps. If it starts a tool without a
-message, a first-tool hook sends one brief fallback acknowledgement. Text chat
+before tools and useful updates between steps. If a spoken turn starts a tool
+before the agent has said anything, a first-tool hook speaks one brief phrase
+("One moment."), so a lookup never begins with a long silence. This is
+`platforms.livekit.extra.acknowledgements.tool_start` (default `true`);
+`acknowledgements.enabled` additionally speaks a phrase on any turn that is
+still silent after `delay_seconds`, and the conversation defaults keep that
+off. Text chat
 receives text only; voice turns also speak updates asynchronously, without
 holding up the tool. Internal reasoning and operational notices remain filtered.
 
