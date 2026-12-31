@@ -68,18 +68,27 @@ for 0.2 seconds: a sentence said before a tool call is heard while the model
 is still writing the call, and a one-sentence reply does not wait for the end
 of the turn. Each passage is logged as agent speech when it starts.
 
-The platform prompt uses this for requests that need a lookup: before its
-tool calls the model says one short sentence with its likely answer, when
-it already has one, and what it is confirming, or else what it is checking.
-After the lookup it starts with what it found instead of repeating the
-pick. The traveller then hears something useful about four seconds after
-the question instead of waiting for the lookups to finish. The prompt also
-keeps a spoken request to one quick round of lookups (destination knowledge
-and a web search): reading web pages took 6 to 39 seconds in January 2027
-and running code restores the configured reasoning effort. The model opens
-pages or runs code for a spoken request only when the speaker asks it to
-check carefully, research or plan; otherwise it says what it could not
-confirm and offers to look further.
+The platform prompt uses this for requests that need a lookup: the model
+starts its first step with one short sentence that holds its likely answer,
+when it already has one, and what it is confirming, or else what it is
+checking. After the lookups it starts with what it found. The traveller
+then hears the gist of the answer before the lookups finish. That sentence
+reaches the plugin as an interim message; with Kokoro its opening clause is
+synthesized and played first and the rest follows in the same speaking
+session.
+
+The prompt asks for exactly one tool call in that first step. On the
+`openai-codex` route the sentence arrived 1.5 to 1.8 seconds into a model
+response that made one call and 3.1 to 3.3 seconds into one that made
+several (medians over 66 responses, January 2027), at the very end of the
+response. The other lookups go together into the next step.
+
+The prompt also keeps a spoken request to quick lookups (destination
+knowledge and web searches): reading web pages took 6 to 39 seconds in
+January 2027 and running code restores the configured reasoning effort.
+The model opens pages or runs code for a spoken request only when the
+speaker asks it to check carefully, research or plan; otherwise it says
+what it could not confirm and offers to look further.
 
 The final response stays authoritative. When Hermes delivers it, the adapter
 compares it with the sentences already committed to speech and speaks only

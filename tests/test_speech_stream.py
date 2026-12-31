@@ -324,6 +324,25 @@ class LongPassageTests(unittest.TestCase):
             self.assertEqual(mod.split_long_passage(text, 60), (text, ""), text)
 
 
+class OpeningAndRestTests(unittest.TestCase):
+    def test_an_update_is_cut_after_its_opening_clause(self):
+        self.assertEqual(
+            mod.opening_and_rest("I'd pick the Viaduct walk; I'll check the waterfront route."),
+            ("I'd pick the Viaduct walk;", "I'll check the waterfront route."),
+        )
+        self.assertEqual(
+            mod.opening_and_rest("The gallery is my pick. I'm checking its holiday hours. Back in a moment."),
+            ("The gallery is my pick.", "I'm checking its holiday hours. Back in a moment."),
+        )
+
+    def test_a_short_update_stays_whole(self):
+        self.assertEqual(mod.opening_and_rest("Still checking."), ("Still checking.", ""))
+        # The remainder would be too short to be worth a synthesis of its own.
+        self.assertEqual(mod.opening_and_rest("I'm checking the ferry times, one moment."),
+                         ("I'm checking the ferry times, one moment.", ""))
+        self.assertEqual(mod.opening_and_rest(""), ("", ""))
+
+
 class CompleteSentenceTests(unittest.TestCase):
     def pending(self, text):
         stream = mod.SentenceStream()

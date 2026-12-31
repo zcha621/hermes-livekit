@@ -44,11 +44,14 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("MCP servers", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertIn("/no_think", plugin._LIVEKIT_PLATFORM_HINT)
         # Before lookups the likely answer is spoken, and confirmed afterwards without repeating it.
-        self.assertIn("say one sentence of under fifteen words: your likely answer or pick", plugin._LIVEKIT_PLATFORM_HINT)
-        self.assertIn("After the lookup do not say the pick again", plugin._LIVEKIT_PLATFORM_HINT)
+        self.assertIn("one\nsentence of under fifteen words: your likely answer or pick", plugin._LIVEKIT_PLATFORM_HINT)
+        self.assertIn("After the lookups do not say the pick again", plugin._LIVEKIT_PLATFORM_HINT)
+        # The sentence arrives late when its step holds several tool calls.
+        self.assertIn("Make\nexactly one tool call in that first step", plugin._LIVEKIT_PLATFORM_HINT)
+        self.assertNotIn("Make independent lookups together in one step", plugin._LIVEKIT_PLATFORM_HINT)
         # A spoken request is not held up by page reads or code unless the speaker asks for depth.
-        self.assertIn("Keep a spoken request to one quick round of lookups", plugin._LIVEKIT_PLATFORM_HINT)
-        self.assertIn("unless the speaker asks you to\ncheck carefully, research or plan", plugin._LIVEKIT_PLATFORM_HINT)
+        self.assertIn("Keep a spoken request to quick lookups", plugin._LIVEKIT_PLATFORM_HINT)
+        self.assertIn("unless the speaker asks you to check carefully, research or plan", plugin._LIVEKIT_PLATFORM_HINT)
         # A short opening sentence is synthesized sooner than a long one.
         self.assertIn("Open a spoken answer with a\ncomplete sentence of two to six words", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertIn('search_destination_knowledge needs only {"query": "..."}', plugin._LIVEKIT_PLATFORM_HINT)

@@ -46,12 +46,14 @@ try:
     from .context_budget import bounded_json, excerpt, map_evidence, transcript_evidence
     from .service_access import MeetingServiceAccess, meeting_service_method, room_service_call, service_env as _service_getenv
     from .speech_stream import (
-        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, remaining_after, speakable, split_long_passage,
+        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, opening_and_rest, remaining_after, speakable,
+        split_long_passage,
         split_passages,
     )
 except ImportError:
     from speech_stream import (
-        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, remaining_after, speakable, split_long_passage,
+        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, opening_and_rest, remaining_after, speakable,
+        split_long_passage,
         split_passages,
     )
     from context_tools import active_room, active_turn
@@ -3288,20 +3290,25 @@ class LiveKitAdapter(BasePlatformAdapter):
             directory = os.path.join(tempfile.gettempdir(), "hermes_livekit")
             os.makedirs(directory, exist_ok=True)
             # The local Kokoro server returns WAV without an encoding step.
-            suffix = "wav" if await asyncio.to_thread(_uses_kokoro) else "mp3"
+            kokoro = await asyncio.to_thread(_uses_kokoro)
+            suffix = "wav" if kokoro else "mp3"
+            # Kokoro takes as long as the passage is: the opening clause is
+            # spoken while the rest of the update is synthesized.
+            opening, rest = opening_and_rest(text) if kokoro else (text, "")
             output_path = os.path.join(directory, f"update_{uuid.uuid4().hex}.{suffix}")
             result = json.loads(await asyncio.to_thread(
-                text_to_speech_tool, text=text, output_path=output_path,
+                text_to_speech_tool, text=opening, output_path=output_path,
             ))
             if (generation != self._tool_ack_generation
                     or not result.get("success", True)
                     or not os.path.isfile(output_path)):
                 return
             await self.play_tts(
-                self._room_name, output_path, caption=text,
+                self._room_name, output_path, caption=opening,
                 metadata={"_interim_send": True,
                           "_livekit_update_generation": generation,
                           "_livekit_transcript_recorded": True},
+                **({"then": rest} if rest else {}),
             )
         except asyncio.CancelledError:
             raise
@@ -6099,11 +6106,14 @@ class LiveKitAdapter(BasePlatformAdapter):
         caption: Optional[str] = None,
         *, walking: Optional[_WalkingPlayback] = None,
         stream: Optional[tuple["_ReplyStream", Any, bytes]] = None,
+        then: str = "",
     ) -> SendResult:
         """Play TTS audio into the LiveKit room via the published audio track.
 
         ``stream`` carries the first ready passage of a streamed reply; the
         session then keeps playing that reply's passages as they are ready.
+        ``then`` is the rest of a spoken update whose opening is in
+        ``audio_path``: it is synthesized while the opening plays.
         """
         if _text_only_turn.get():
             return SendResult(success=True)
@@ -6158,6 +6168,9 @@ class LiveKitAdapter(BasePlatformAdapter):
                 # only its remaining sentences while decoding and playing the first.
                 rest = verified[4] if verified and len(verified) > 4 and script == verified[1] else ""
                 if rest and not (notice or interim or acknowledgement):
+                    continuation = asyncio.create_task(asyncio.to_thread(self._synthesize_continuation, rest))
+                elif then and interim and not (notice or acknowledgement):
+                    rest = then
                     continuation = asyncio.create_task(asyncio.to_thread(self._synthesize_continuation, rest))
                 pcm_data = walking.pcm if walking else passage_pcm if reply else await asyncio.to_thread(
                     self._decode_audio_to_pcm, audio_path
@@ -6245,14 +6258,19 @@ class LiveKitAdapter(BasePlatformAdapter):
                             if (self._playback_interrupt.is_set() or speech_generation != self._speech_generation
                                     or privacy_generation != self._privacy.generation
                                     or turn_generation != self._invoked_turn_generation
-                                    or self._push_to_talk_sessions):
+                                    or self._push_to_talk_sessions
+                                    # The reply itself has started: the rest of an update is stale.
+                                    or (update_generation is not None
+                                        and update_generation != self._tool_ack_generation)):
                                 break
                             if not following:
-                                self._last_spoken_source = ""
+                                if not interim:
+                                    self._last_spoken_source = ""
                                 logger.warning("[%s] Speech continuation unavailable", self.name)
                                 break
                             continuation = None
-                            await self._record_agent_transcript(rest, kind="speech")
+                            if not (metadata or {}).get("_livekit_transcript_recorded"):
+                                await self._record_agent_transcript(rest, kind="speech")
                             pcm_data, offset = following, 0
                         elif offset >= len(pcm_data) and reply:
                             passage = await reply.next(self._playback_interrupt)

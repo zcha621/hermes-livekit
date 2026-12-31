@@ -177,6 +177,58 @@ class ConversationUpdateTests(IsolatedAsyncioTestCase):
             play.assert_not_awaited()
             self.assertEqual([path for path in Path(directory).rglob('*') if path.is_file()], [])
 
+    async def test_a_kokoro_update_speaks_its_opening_clause_first(self):
+        generation = self.worker._tool_ack_generation
+        spoken = []
+
+        def synthesize(*, text, output_path):
+            spoken.append(text)
+            Path(output_path).write_bytes(b'test')
+            return json.dumps({'success': True, 'file_path': output_path})
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(mod.tempfile, 'gettempdir', return_value=directory), \
+                patch.object(mod, '_uses_kokoro', return_value=True), \
+                patch('tools.tts_tool.check_tts_requirements', return_value=True), \
+                patch('tools.tts_tool.text_to_speech_tool', side_effect=synthesize), \
+                patch.object(self.worker, 'play_tts', AsyncMock()) as play:
+            await self.worker._speak_conversation_update(
+                "I'd pick the Viaduct walk; I'll check the waterfront route.", generation)
+        self.assertEqual(spoken, ["I'd pick the Viaduct walk;"])
+        self.assertEqual(play.await_args.kwargs['caption'], "I'd pick the Viaduct walk;")
+        self.assertEqual(play.await_args.kwargs['then'], "I'll check the waterfront route.")
+
+    async def test_the_rest_of_an_update_plays_in_the_same_speaking_session(self):
+        self.worker._audio_source = SimpleNamespace(capture_frame=AsyncMock())
+        self.worker._ensure_connected_for_playback = AsyncMock()
+        self.worker._publish_agent_event = AsyncMock()
+        metadata = {'_interim_send': True, '_livekit_update_generation': self.worker._tool_ack_generation,
+                    '_livekit_transcript_recorded': True}
+        with patch.object(self.worker, '_decode_audio_to_pcm', return_value=b'\0' * 1920), \
+                patch.object(self.worker, '_synthesize_continuation', return_value=b'\0' * 3840) as rest:
+            await self.worker.play_tts('test-room', 'update.wav', caption="I'd pick the Viaduct walk;",
+                                       metadata=metadata, then="I'll check the waterfront route.")
+        rest.assert_called_once_with("I'll check the waterfront route.")
+        self.assertEqual(self.worker._audio_source.capture_frame.await_count, 3)
+        self.assertEqual(self.worker._agent_state, 'thinking')
+        self.worker._record_agent_transcript.assert_not_awaited()
+
+    async def test_the_rest_of_an_update_is_dropped_once_the_reply_has_started(self):
+        self.worker._audio_source = SimpleNamespace(capture_frame=AsyncMock())
+        self.worker._ensure_connected_for_playback = AsyncMock()
+        self.worker._publish_agent_event = AsyncMock()
+        metadata = {'_interim_send': True, '_livekit_update_generation': self.worker._tool_ack_generation,
+                    '_livekit_transcript_recorded': True}
+
+        def synthesize(script):
+            # The reply closes the update window while the rest is being prepared.
+            self.worker._tool_ack_generation += 1
+            return b'\0' * 3840
+        with patch.object(self.worker, '_decode_audio_to_pcm', return_value=b'\0' * 1920), \
+                patch.object(self.worker, '_synthesize_continuation', side_effect=synthesize):
+            await self.worker.play_tts('test-room', 'update.wav', caption="I'd pick the Viaduct walk;",
+                                       metadata=metadata, then="I'll check the waterfront route.")
+        self.assertEqual(self.worker._audio_source.capture_frame.await_count, 1)
+
     async def test_interim_audio_returns_to_thinking_without_finishing_task(self):
         self.worker._audio_source = SimpleNamespace(capture_frame=AsyncMock())
         self.worker._ensure_connected_for_playback = AsyncMock()

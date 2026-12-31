@@ -176,6 +176,25 @@ def split_long_passage(text: str, limit: int) -> tuple[str, str]:
     return text, ""
 
 
+def opening_and_rest(text: str) -> tuple[str, str]:
+    """Cut finished text after its opening clause or sentence.
+
+    Returns ``(opening, rest)``. ``rest`` is ``""`` when no pause leaves both
+    parts worth saying. A synthesizer that takes as long as the passage is
+    starts speaking sooner on the opening and prepares the rest meanwhile.
+    """
+    text = str(text or "").strip()
+    stream = SentenceStream()
+    parts = stream.feed(text)
+    tail = stream.flush()
+    if tail:
+        parts.append(tail)
+    rest = " ".join(parts[1:])
+    if len(rest) < FIRST_PHRASE_TAIL_CHARS:
+        return text, ""
+    return parts[0], rest
+
+
 def split_passages(text: str, limit: int = CHUNK_MAX_CHARS) -> list[str]:
     """Split finished text at sentence ends into passages of at most ``limit``."""
     stream = SentenceStream(first_clause=False)
