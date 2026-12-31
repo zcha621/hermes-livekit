@@ -30,6 +30,17 @@ class SentenceStreamTests(unittest.TestCase):
             self.assertEqual(stream(text, size), (
                 ["Yes. The museum opens at nine today!", "Would you like the walking route?"], "I can add it."))
 
+    def test_first_passage_may_end_at_a_dash_written_without_spaces(self):
+        stream = mod.SentenceStream()
+        self.assertEqual(
+            stream.feed("Spend the afternoon at the Maritime Museum by the Viaduct—it is a cosy way to stay dry. Then"),
+            ["Spend the afternoon at the Maritime Museum by the Viaduct—", "it is a cosy way to stay dry."])
+        # A range of numbers is not a break, and a comma inside a number is not either.
+        stream = mod.SentenceStream()
+        self.assertEqual(stream.feed("The gallery is open today from 10–5 and entry costs 1,200 yen for"), [])
+        self.assertEqual(stream.feed(" adults. Next"),
+                         ["The gallery is open today from 10–5 and entry costs 1,200 yen for adults."])
+
     def test_first_passage_may_end_at_a_clause_but_later_ones_wait_for_the_sentence(self):
         sentences, tail = stream(
             "Take the ferry over to Devonport; with three hours, you will have time to wander, eat and return. Done")

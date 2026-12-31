@@ -28,7 +28,9 @@ _LIST_NUMBER_RE = re.compile(r"(?:^|\s)\d{1,2}\.$")
 # Terminal punctuation, optional closing quotes or brackets, then whitespace
 # and the first character of what follows.
 _SENTENCE_END_RE = re.compile(r"[.!?…]+[\"'”’)\]]*(\s+)(?=\S)")
-_CLAUSE_END_RE = re.compile(r"[,;:—–](\s+)(?=\S)")
+# A dash often joins two clauses without spaces ("the Viaduct—it is an easy walk");
+# between digits it is a range ("10–12") and never a break.
+_CLAUSE_END_RE = re.compile(r"(?:[,;:](?=\s)|(?<!\d)[—–]|[—–](?!\d))(\s*)(?=\S)")
 _LINE_END_RE = re.compile(r"[ \t]*\n\s*(?=\S)")
 _SENTENCE_CLOSED_RE = re.compile(r"[.!?…]+[\"'”’)\]]*$")
 # Material the final-reply sanitizer handles with whole-text rules. Seeing any
