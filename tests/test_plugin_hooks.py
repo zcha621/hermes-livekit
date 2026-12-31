@@ -45,6 +45,8 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/no_think", plugin._LIVEKIT_PLATFORM_HINT)
         # A spoken lead-in before lookups, and the one lookup whose arguments the hint states.
         self.assertIn("first say one short sentence", plugin._LIVEKIT_PLATFORM_HINT)
+        # A short opening sentence is synthesized sooner than a long one.
+        self.assertIn("Open a spoken answer with a\ncomplete sentence of two to six words", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertIn('search_destination_knowledge needs only {"query": "..."}', plugin._LIVEKIT_PLATFORM_HINT)
         import destination_knowledge
         knowledge = Mock()
