@@ -43,6 +43,13 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("For explicit location or time questions", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertIn("MCP servers", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertIn("/no_think", plugin._LIVEKIT_PLATFORM_HINT)
+        # A spoken lead-in before lookups, and the one lookup whose arguments the hint states.
+        self.assertIn("first say one short sentence", plugin._LIVEKIT_PLATFORM_HINT)
+        self.assertIn('search_destination_knowledge needs only {"query": "..."}', plugin._LIVEKIT_PLATFORM_HINT)
+        import destination_knowledge
+        knowledge = Mock()
+        destination_knowledge.register_tools(knowledge)
+        self.assertEqual(knowledge.register_tool.call_args.kwargs["schema"]["parameters"]["required"], ["query"])
         self.assertNotIn("Aotearoa New Zealand", plugin._LIVEKIT_PLATFORM_HINT)
         self.assertNotIn("Never end a turn", plugin._LIVEKIT_PLATFORM_HINT)
 
@@ -83,11 +90,60 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(declared), set(registered_tool_names))
         hook_names = [call.args[0] for call in context.register_hook.call_args_list]
         self.assertEqual(
-            hook_names, ["pre_tool_call", "post_api_request", "on_session_finalize"]
+            hook_names,
+            ["on_stream_delta", "pre_tool_call", "post_api_request", "on_session_finalize"],
         )
-        context.register_middleware.assert_called_once_with(
-            "llm_request", plugin._qwen_realtime_request_middleware
+        self.assertEqual(
+            [call.args for call in context.register_middleware.call_args_list],
+            [("llm_request", plugin._qwen_realtime_request_middleware),
+             ("llm_request", plugin._voice_first_response_middleware)],
         )
+
+    def test_first_voice_model_call_uses_light_reasoning_and_tool_steps_keep_the_configured_effort(self):
+        adapter = SimpleNamespace(first_response_effort=lambda: "low")
+        turn = SimpleNamespace(text="Where should I have lunch nearby?")
+        request = {"model": "gpt-6-sol", "reasoning": {"effort": "medium", "summary": "auto"}}
+        room, active = plugin.active_room.set(adapter), plugin.active_turn.set(turn)
+        try:
+            first = plugin._voice_first_response_middleware(
+                platform="livekit", request=request, api_call_count=1)
+            self.assertEqual(first["request"]["reasoning"], {"effort": "low", "summary": "auto"})
+            self.assertEqual(request["reasoning"]["effort"], "medium")
+            # After a lookup the turn is still conversation; other tools restore the configured effort.
+            def after(tool):
+                return plugin._voice_first_response_middleware(platform="livekit", api_call_count=2, request={
+                    **request, "input": [{"role": "user", "content": "lunch?"},
+                                         {"type": "function_call", "name": tool, "arguments": "{}"}]})
+            self.assertEqual(after("search_destination_knowledge")["request"]["reasoning"]["effort"], "low")
+            self.assertIsNone(after("save_itinerary_draft"))
+            self.assertIsNone(plugin._voice_first_response_middleware(
+                platform="livekit", request=request, api_call_count=2))
+            self.assertIsNone(plugin._voice_first_response_middleware(
+                platform="discord", request=request, api_call_count=1))
+            turn.text = "Take your time and plan a detailed itinerary for tomorrow."
+            self.assertIsNone(plugin._voice_first_response_middleware(
+                platform="livekit", request=request, api_call_count=1))
+            turn.text, turn._livekit_text_only = "Where should I have lunch nearby?", True
+            self.assertIsNone(plugin._voice_first_response_middleware(
+                platform="livekit", request=request, api_call_count=1))
+        finally:
+            plugin.active_turn.reset(active)
+            plugin.active_room.reset(room)
+
+    def test_stream_text_reaches_only_the_active_livekit_voice_turn(self):
+        calls = []
+        adapter = SimpleNamespace(schedule_reply_text=lambda *args: calls.append(args))
+        turn = SimpleNamespace()
+        plugin._on_stream_delta_hook(surface="livekit", kind="text", delta="Hello.", iteration=1)
+        room, active = plugin.active_room.set(adapter), plugin.active_turn.set(turn)
+        try:
+            plugin._on_stream_delta_hook(surface="livekit", kind="reasoning", delta="hidden", iteration=1)
+            plugin._on_stream_delta_hook(surface="discord", kind="text", delta="Hello.", iteration=1)
+            plugin._on_stream_delta_hook(surface="livekit", kind="text", delta="Hello.", iteration=2)
+        finally:
+            plugin.active_turn.reset(active)
+            plugin.active_room.reset(room)
+        self.assertEqual(calls, [(turn, 2, "Hello.")])
 
     def test_qwen_livekit_request_middleware_sets_native_nonthinking_flag(self):
         request = {

@@ -163,7 +163,9 @@ def guide_prompt(window, remarks, *, voice, owner):
         "Keep personal details private. Ask one short question only if it changes the recommendation. "
     )
     if voice:
-        advice += ("Speak in one or two short sentences unless asked for detail. Skip lists, filler, "
+        # Speech starts as soon as the first sentence is written, so a short opening is heard sooner.
+        advice += ("Speak in one or two short sentences unless asked for detail. Open with the answer "
+                   "itself in a brief first sentence. Skip lists, filler, "
                    "raw coordinates and URLs. Put supporting links in chat. ")
     if owner:
         advice += (

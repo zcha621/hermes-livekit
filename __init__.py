@@ -22,18 +22,22 @@ try:
     from .adapter import (  # type: ignore[import-not-found]  # noqa: E402
         LIVE_ADAPTERS,
         active_room,
+        active_turn,
         LiveKitAdapter,
         MultiRoomLiveKitAdapter,
         check_livekit_requirements,
     )
+    from .speech_stream import first_response_request
 except ImportError:  # Direct-file test and legacy entry-point compatibility.
     from adapter import (  # noqa: E402
         LIVE_ADAPTERS,
         active_room,
+        active_turn,
         LiveKitAdapter,
         MultiRoomLiveKitAdapter,
         check_livekit_requirements,
     )
+    from speech_stream import first_response_request
 
 logger = logging.getLogger("gateway.platforms.livekit")
 
@@ -90,6 +94,39 @@ def _qwen_realtime_request_middleware(**kwargs):
         "request": updated,
         "reason": "livekit_qwen_realtime_nonthinking",
     }
+
+
+def _voice_first_response_middleware(**kwargs):
+    """Keep the conversational model calls of a spoken LiveKit turn on a light effort.
+
+    The first call is what the traveller waits on: it either answers directly
+    or picks a tool, and calls that follow only lookups are the same kind of
+    work. A turn that uses any other tool, a speaker who asks for careful
+    thought, typed chat and every other platform keep the configured effort.
+    """
+    if str(kwargs.get("platform") or "").lower() != "livekit":
+        return None
+    adapter, turn = active_room.get(), active_turn.get()
+    if adapter is None or turn is None or getattr(turn, "_livekit_text_only", False):
+        return None
+    request = first_response_request(
+        kwargs.get("request"),
+        api_call_count=kwargs.get("api_call_count") or 0,
+        effort=adapter.first_response_effort(),
+        user_text=str(getattr(turn, "text", "") or ""),
+    )
+    if request is None:
+        return None
+    return {"request": request, "reason": "livekit_voice_first_response_effort"}
+
+
+def _on_stream_delta_hook(**kwargs) -> None:
+    """Speak a LiveKit reply sentence by sentence while the model writes it."""
+    if kwargs.get("kind") != "text" or str(kwargs.get("surface") or "").lower() != "livekit":
+        return
+    adapter, turn = active_room.get(), active_turn.get()
+    if adapter is not None and turn is not None:
+        adapter.schedule_reply_text(turn, kwargs.get("iteration"), str(kwargs.get("delta") or ""))
 
 
 def _on_post_api_request_hook(**kwargs) -> None:
@@ -161,6 +198,7 @@ def _on_pre_tool_call_hook(**kwargs) -> None:
     """Acknowledge the first tool only in the originating LiveKit turn."""
     adapter = active_room.get()
     if adapter is not None:
+        adapter.pause_reply_stream(active_turn.get())
         adapter.bind_tool_acknowledgement_session(str(kwargs.get("session_id") or ""))
         adapter.schedule_tool_acknowledgement(
             session_id=str(kwargs.get("session_id") or ""),
@@ -205,9 +243,14 @@ map viewport, camera, persona or past conversation. Distinguish the on-site phon
 participant from the remote speaker; report stale fixes as last known and missing
 GPS as unavailable. Refer to the saved itinerary for planning and use the
 speaker-labelled meeting transcript to recall what participants said.
-Answer directly when fresh evidence suffices. Start routine lookups silently.
+Answer directly when fresh evidence suffices. When a spoken request needs a
+lookup, first say one short sentence of under ten words about what you are
+checking, specific to the request, and make the tool calls in that same step.
+Make independent lookups together in one step, not one after another.
+search_destination_knowledge needs only {"query": "..."}: call it without
+describing it first.
 For longer searches, give one useful update when a finding changes the options.
-Skip generic acknowledgements and never read out a research log.
+Never read out a research log.
 For lengthy independent work, use delegate_task when available. Follow its
 background-delivery instructions: once dispatched, give a short status and end
 your turn so you can respond to the user while the work continues. Handle the
@@ -397,6 +440,8 @@ def register(ctx) -> None:
     # hook releases in-flight futures during reset.
     try:
         ctx.register_middleware("llm_request", _qwen_realtime_request_middleware)
+        ctx.register_middleware("llm_request", _voice_first_response_middleware)
+        ctx.register_hook("on_stream_delta", _on_stream_delta_hook)
         ctx.register_hook("pre_tool_call", _on_pre_tool_call_hook)
         ctx.register_hook("post_api_request", _on_post_api_request_hook)
         ctx.register_hook("on_session_finalize", _on_session_finalize_hook)

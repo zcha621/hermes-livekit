@@ -1,0 +1,174 @@
+"""Sentence streaming and the first-response reasoning policy are pure text logic."""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import speech_stream as mod  # noqa: E402
+
+
+def stream(text, size=3):
+    splitter, sentences = mod.SentenceStream(), []
+    for start in range(0, len(text), size):
+        sentences += splitter.feed(text[start:start + size])
+    return sentences, splitter.flush()
+
+
+class SentenceStreamTests(unittest.TestCase):
+    def test_sentences_are_released_as_soon_as_the_next_one_begins(self):
+        splitter = mod.SentenceStream()
+        self.assertEqual(splitter.feed("Take the ferry to Devonport."), [])
+        self.assertEqual(splitter.feed(" It"), ["Take the ferry to Devonport."])
+        self.assertEqual(splitter.feed(" is a short crossing. Save Waiheke"), ["It is a short crossing."])
+        self.assertEqual(splitter.flush(), "Save Waiheke")
+        self.assertEqual(splitter.flush(), "")
+
+    def test_token_sized_deltas_give_the_same_sentences(self):
+        text = "Yes. The museum opens at nine today! Would you like the walking route? I can add it."
+        for size in (1, 2, 5, 40, len(text)):
+            self.assertEqual(stream(text, size), (
+                ["Yes. The museum opens at nine today!", "Would you like the walking route?"], "I can add it."))
+
+    def test_first_passage_may_end_at_a_clause_but_later_ones_wait_for_the_sentence(self):
+        sentences, tail = stream(
+            "Take the ferry over to Devonport; with three hours, you will have time to wander, eat and return. Done")
+        self.assertEqual(sentences, [
+            "Take the ferry over to Devonport;",
+            "with three hours, you will have time to wander, eat and return."])
+        self.assertEqual(tail, "Done")
+        # A short interjection is not worth a separate synthesis request.
+        self.assertEqual(stream("Sure, the gallery is free on Sundays. Next")[0],
+                         ["Sure, the gallery is free on Sundays."])
+
+    def test_abbreviations_decimals_and_list_numbers_do_not_end_a_sentence(self):
+        text = ("Walk past Mt. Eden and continue another 1.5 km to the cafe, e.g. the one by the park. "
+                "Then choose:\n1. The summit track\n2. The garden loop\nBoth are easy.")
+        sentences, tail = stream(text)
+        self.assertEqual(sentences, [
+            "Walk past Mt. Eden and continue another 1.5 km to the cafe,",
+            "e.g. the one by the park.",
+            "Then choose:",
+            "1. The summit track",
+            "2. The garden loop",
+        ])
+        self.assertEqual(tail, "Both are easy.")
+
+    def test_leading_break_after_a_tool_step_is_ignored(self):
+        self.assertEqual(stream("\n\nThe ferry leaves at ten past two. Shall I add it?")[0],
+                         ["The ferry leaves at ten past two."])
+
+    def test_finished_text_splits_into_bounded_passages(self):
+        text = " ".join(["This sentence is exactly forty characters."] * 12)
+        passages = mod.split_passages(text, limit=130)
+        self.assertEqual(" ".join(passages), text)
+        self.assertTrue(all(len(passage) <= 130 for passage in passages))
+        self.assertEqual(mod.split_passages("One short answer"), ["One short answer"])
+        self.assertEqual(mod.split_passages("  "), [])
+
+
+class SpokenTextTests(unittest.TestCase):
+    def test_visual_syntax_is_removed_and_unsafe_material_is_detected(self):
+        self.assertEqual(mod.speakable("**Devonport** is [lovely](https://example.test/x) today."),
+                         "Devonport is lovely today.")
+        self.assertFalse(mod.is_unsafe("Devonport (the village) is lovely."))
+        for text in ("<think>plan", "```python", "MEDIA:/tmp/a.png", "use a > b"):
+            self.assertTrue(mod.is_unsafe(text), text)
+
+    def test_remainder_ignores_formatting_differences(self):
+        script = "Take the ferry to Devonport; it is a short crossing. Save Waiheke for a longer day."
+        self.assertEqual(mod.remaining_after(script, "Take the  ferry to **Devonport**;"),
+                         "it is a short crossing. Save Waiheke for a longer day.")
+        self.assertEqual(mod.remaining_after(script, "Take the ferry to Devonport; it is a short crossing."),
+                         "Save Waiheke for a longer day.")
+        self.assertEqual(mod.remaining_after(script, script), "")
+        self.assertEqual(mod.remaining_after(script, ""), script)
+        # Everything the final text contains was already spoken.
+        self.assertEqual(mod.remaining_after("Take the ferry.", "Take the ferry. And more."), "")
+
+    def test_unrelated_text_is_not_a_prefix_but_a_late_edit_resumes_at_the_next_sentence(self):
+        script = "The museum opens at nine. Entry is free today."
+        self.assertIsNone(mod.remaining_after(script, "Let me check the opening hours."))
+        spoken = "The museum opens at nine. Entry is free todya."
+        self.assertEqual(mod.remaining_after(script + " Bring a jacket.", spoken), "Bring a jacket.")
+        # A final reply that gained an opening still continues after what was spoken.
+        self.assertEqual(mod.remaining_after("Good news! " + script + " Bring a jacket.", script), "Bring a jacket.")
+        self.assertIsNone(mod.remaining_after("Good news! Opens at nine. Bring a jacket.", "Opens at nine."))
+
+
+class FirstResponseEffortTests(unittest.TestCase):
+    def request(self, effort="medium"):
+        return {"model": "gpt-6-sol", "reasoning": {"effort": effort, "summary": "auto"}, "input": []}
+
+    def test_the_first_call_of_a_turn_is_lowered(self):
+        request = self.request()
+        updated = mod.first_response_request(request, api_call_count=1, effort="low", user_text="Any cafes?")
+        self.assertEqual(updated["reasoning"], {"effort": "low", "summary": "auto"})
+        self.assertEqual(request["reasoning"]["effort"], "medium")
+        self.assertIs(updated["input"], request["input"])
+        # A later call with no readable tool history keeps the configured effort.
+        self.assertIsNone(mod.first_response_request(request, api_call_count=2, effort="low"))
+        self.assertIsNone(mod.first_response_request(
+            {"reasoning": {"effort": "medium"}}, api_call_count=7, effort="low"))
+
+    def turn(self, *calls, earlier=()):
+        items = [{"role": "user", "content": "earlier question"}]
+        items += [{"type": "function_call", "name": name, "arguments": "{}"} for name in earlier]
+        items += [{"role": "user", "content": [{"type": "input_text", "text": "Any walks nearby?"}]}]
+        for name, arguments in calls:
+            items += [{"type": "reasoning", "summary": []},
+                      {"type": "function_call", "name": name, "arguments": arguments, "call_id": "c"},
+                      {"type": "function_call_output", "call_id": "c", "output": "{}"}]
+        return {"reasoning": {"effort": "medium", "summary": "auto"}, "input": items}
+
+    def lowered(self, request, count=3):
+        return mod.first_response_request(request, api_call_count=count, effort="low") is not None
+
+    def test_calls_after_lookups_stay_light_and_other_tools_restore_the_configured_effort(self):
+        bridge = '{"calls": [{"name": "search_destination_knowledge", "arguments": {"query": "walks"}}]}'
+        self.assertTrue(self.lowered(self.turn(
+            ("skill_view", "{}"), ("tool_describe", "{}"), ("tool_call", bridge), ("web_search", "{}"))))
+        self.assertTrue(self.lowered(self.turn(("get_traveller_location", "{}"))))
+        # Work from an earlier turn does not count against this one.
+        self.assertTrue(self.lowered(self.turn(("web_search", "{}"), earlier=("save_itinerary_draft",))))
+        for name, arguments in (
+            ("save_itinerary_draft", "{}"), ("delegate_task", "{}"), ("terminal", "{}"),
+            ("tool_call", '{"calls": [{"name": "confirm_itinerary_draft", "arguments": {}}]}'),
+            ("tool_call", "not json"), ("", "{}"),
+        ):
+            self.assertFalse(self.lowered(self.turn(("web_search", "{}"), (name, arguments))), name)
+
+    def test_chat_completions_tool_history_is_read_the_same_way(self):
+        def request(name):
+            return {"reasoning": {"effort": "medium"}, "messages": [
+                {"role": "user", "content": "Any walks nearby?"},
+                {"role": "assistant", "tool_calls": [{"function": {"name": name, "arguments": "{}"}}]},
+                {"role": "tool", "content": "{}"}]}
+        self.assertTrue(self.lowered(request("search_destination_knowledge"), 2))
+        self.assertFalse(self.lowered(request("add_confirmed_place_to_itinerary"), 2))
+        self.assertEqual(mod.turn_tool_names({"messages": [{"role": "user", "content": "hi"}]}), [])
+        self.assertIsNone(mod.turn_tool_names({"prompt": "hi"}))
+
+    def test_effort_is_never_raised_and_unknown_requests_are_left_alone(self):
+        self.assertIsNone(mod.first_response_request(self.request("low"), api_call_count=1, effort="low"))
+        self.assertIsNone(mod.first_response_request(self.request("none"), api_call_count=1, effort="low"))
+        self.assertIsNone(mod.first_response_request(self.request(), api_call_count=1, effort=""))
+        self.assertIsNone(mod.first_response_request(self.request(), api_call_count=1, effort="turbo"))
+        self.assertIsNone(mod.first_response_request({"messages": []}, api_call_count=1, effort="low"))
+        self.assertIsNone(mod.first_response_request(self.request("disabled"), api_call_count=1, effort="low"))
+        self.assertEqual(mod.first_response_request(self.request("xhigh"), api_call_count=0, effort="none")
+                         ["reasoning"]["effort"], "none")
+
+    def test_a_request_for_careful_thought_keeps_the_configured_effort(self):
+        for text in ("Think it through carefully before you answer.", "take your time on this one",
+                     "Give me a detailed itinerary for tomorrow", "plan it step by step",
+                     "Can you carefully compare the two ferries?"):
+            self.assertIsNone(
+                mod.first_response_request(self.request(), api_call_count=1, effort="low", user_text=text), text)
+        for text in ("What do you think about lunch?", "Is there time for a coffee?", "Plan B sounds fine."):
+            self.assertIsNotNone(
+                mod.first_response_request(self.request(), api_call_count=1, effort="low", user_text=text), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

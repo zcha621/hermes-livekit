@@ -1,0 +1,233 @@
+"""Streamed replies: sentences are spoken while the model is still writing."""
+import asyncio
+import contextvars
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from test_adapter import livekit_adapter as mod, make_adapter
+
+
+S1 = "The coastal walk fits before your museum booking."
+S2 = "With the time you have left, I would take the short loop."
+S3 = "Leave a little extra time for the return trip through town."
+FULL = f"{S1} {S2} {S3}"
+PCM = b"\0" * 1920
+
+
+class ReplyStreamTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        worker = self.worker = make_adapter()
+        self.addCleanup(mod.LIVE_ADAPTERS.discard, worker)
+        worker._room = SimpleNamespace()
+        worker._running = True
+        worker._audio_source = SimpleNamespace(capture_frame=AsyncMock(), wait_for_playout=AsyncMock())
+        worker._ensure_connected_for_playback = AsyncMock()
+        worker._record_agent_transcript = AsyncMock()
+        worker._set_agent_state = AsyncMock(return_value=1)
+        worker._finish_state_if_current = AsyncMock()
+        worker._publish_agent_event = AsyncMock()
+        worker._send_interaction = AsyncMock()
+        self.event = SimpleNamespace(
+            source=SimpleNamespace(platform="livekit", chat_id="test-room"), text="Where should we walk?")
+        self.enterContext(patch.object(mod, "_uses_kokoro", return_value=True))
+        self.enterContext(patch.object(mod, "STREAM_REPLY_IDLE_SECONDS", 0.05))
+        self.synthesized = []
+        def synthesize(text):
+            self.synthesized.append(text)
+            return PCM
+        self.synthesize = self.enterContext(
+            patch.object(worker, "_synthesize_continuation", side_effect=synthesize))
+        self.enterContext(patch.object(worker, "_decode_audio_to_pcm", return_value=PCM))
+        self.received = []
+        async def original(event, text):
+            self.received.append(text)
+            return await worker.play_tts("test-room", "reply.mp3")
+        self.runner = SimpleNamespace(_send_voice_reply=original)
+        mod._install_runner_voice_preparation(self.runner)
+        for variable, value in ((mod.active_room, worker), (mod.active_turn, self.event)):
+            self.addCleanup(variable.reset, variable.set(value))
+
+    def feed(self, text, iteration=1, size=4):
+        for start in range(0, len(text), size):
+            self.worker.stream_reply_text(self.event, iteration, text[start:start + size])
+
+    def transcripts(self):
+        return [call.args[0] for call in self.worker._record_agent_transcript.await_args_list]
+
+    async def spoken(self, count):
+        async def wait():
+            while self.worker._record_agent_transcript.await_count < count:
+                await asyncio.sleep(0.005)
+        await asyncio.wait_for(wait(), 2)
+
+    async def quiet(self):
+        """Wait until the current speaking session has ended."""
+        reply = self.event._livekit_reply_stream
+        async def wait():
+            while reply.busy or reply.player is None or not reply.player.done() or self.worker._is_playing:
+                await asyncio.sleep(0.005)
+        await asyncio.wait_for(wait(), 2)
+
+    async def finish(self, text=FULL):
+        await self.runner._send_voice_reply(self.event, text)
+        return await self.worker.send("test-room", text)
+
+    async def test_first_sentence_is_heard_before_the_reply_is_complete(self):
+        self.feed(S1 + " With the")
+        await self.spoken(1)
+        self.assertEqual(self.transcripts(), [S1])
+        self.assertEqual(self.synthesized, [S1])
+        self.worker._audio_source.capture_frame.assert_awaited_once()
+        self.assertEqual(self.worker._last_spoken_source, "")
+
+        self.feed(" time you have left, I would take the short loop. Leave a little extra time for the")
+        await self.spoken(2)
+        await self.finish()
+
+        self.assertEqual(self.transcripts(), [S1, S2, S3])
+        self.assertEqual(self.synthesized, [S1, S2, S3])
+        self.assertEqual(self.received, [])
+        self.assertEqual(self.worker._audio_source.capture_frame.await_count, 3)
+        self.assertEqual({call.kwargs.get("kind") for call in self.worker._record_agent_transcript.await_args_list},
+                         {"speech"})
+        # The streamed speech counted as this reply: the text send adds no second copy.
+        self.assertEqual(self.worker._last_spoken_source, "")
+        self.assertFalse(self.worker._is_playing)
+
+    async def test_passages_arriving_together_share_one_speaking_session(self):
+        release = asyncio.Event()
+        async def hold(frame):
+            await release.wait()
+        self.worker._audio_source.capture_frame.side_effect = hold
+        self.feed(FULL + " And")
+        await self.spoken(1)
+        release.set()
+        await self.finish(FULL + " And then head home.")
+        self.assertEqual(self.transcripts(), [S1, f"{S2} {S3}", "And then head home."])
+        self.worker._set_agent_state.assert_awaited_once_with("speaking", force=True)
+        self.assertEqual(self.received, [])
+
+    async def test_single_sentence_reply_takes_the_normal_path(self):
+        self.feed("The museum opens at nine.")
+        await self.finish("The museum opens at nine.")
+        self.assertEqual(self.received, ["The museum opens at nine."])
+        self.assertEqual(self.transcripts(), ["The museum opens at nine."])
+        self.synthesize.assert_not_called()
+
+    async def test_everything_already_spoken_closes_the_turn_without_repeating(self):
+        self.feed(f"{S1} {S2} Leave")
+        await self.spoken(2)
+        await self.quiet()
+        self.worker._set_agent_state.reset_mock()
+        await self.finish(f"{S1} {S2}")
+        self.assertEqual(self.transcripts(), [S1, S2])
+        self.assertEqual(self.received, [])
+        self.worker._set_agent_state.assert_awaited_once_with("idle", force=True)
+
+    async def test_final_text_that_differs_is_spoken_in_full(self):
+        self.feed("Let me think about the best option for you. Maybe")
+        await self.spoken(1)
+        final = "The harbour bridge walk is the best choice today."
+        await self.finish(final)
+        self.assertEqual(self.received, [final])
+        self.assertEqual(self.transcripts(), ["Let me think about the best option for you.", final])
+
+    async def test_barge_in_stops_streamed_speech_and_the_rest_stays_unspoken(self):
+        self.worker._activate_invoked_turn("Hermes")
+        self.worker._audio_source.clear_queue = lambda: None
+        self.worker._audio_source.capture_frame.side_effect = (
+            lambda frame: self.worker._interrupt_playback("owner", explicit=True))
+        with patch.object(self.worker, "handle_message", AsyncMock()):
+            self.feed(S1 + " With the time you have left, I would take the short loop. Leave")
+            await self.spoken(1)
+            await self.quiet()
+            await self.finish()
+        self.assertEqual(self.transcripts(), [S1])
+        self.assertEqual(self.received, [])
+        self.worker._audio_source.capture_frame.assert_awaited_once()
+
+    async def test_markup_or_reasoning_leaves_the_reply_to_the_verified_path(self):
+        self.feed("<think>The user wants a walk, so compare both.</think> " + FULL + " And")
+        await asyncio.sleep(0.02)
+        self.synthesize.assert_not_called()
+        self.assertEqual(self.transcripts(), [])
+        await self.finish(FULL)
+        # The sanitized final reply is spoken by the normal opening-then-rest path.
+        self.assertEqual(self.received, [S1])
+        self.assertEqual(self.transcripts(), [S1, f"{S2} {S3}"])
+
+    async def test_typed_turn_disabled_setting_and_closed_turn_never_stream(self):
+        self.event._livekit_text_only = True
+        self.feed(FULL)
+        self.event._livekit_text_only = False
+        self.worker._stream_speech = False
+        self.feed(FULL)
+        self.worker._stream_speech = True
+        self.event._livekit_reply_closed = True
+        self.feed(FULL)
+        await asyncio.sleep(0.02)
+        self.assertFalse(hasattr(self.event, "_livekit_reply_stream"))
+        self.synthesize.assert_not_called()
+        silent = make_adapter({"audio": {"stream_speech": False}})
+        self.addCleanup(mod.LIVE_ADAPTERS.discard, silent)
+        self.assertFalse(silent._stream_speech)
+
+    async def test_update_before_a_tool_speaks_only_what_streaming_has_not(self):
+        self.worker._event_loop = asyncio.get_running_loop()
+        update = "That sounds like a lovely plan. Let me check the ferry times."
+        self.feed(update)
+        await self.spoken(1)
+        self.worker.pause_reply_stream(self.event)
+        with patch.object(self.worker, "_speak_conversation_update", AsyncMock()) as speak:
+            await self.worker.send("test-room", update, metadata={"_interim_send": True})
+            await asyncio.sleep(0)
+        self.assertEqual(speak.call_args.args[0], "Let me check the ferry times.")
+        self.assertEqual(self.transcripts(), ["That sounds like a lovely plan.", "Let me check the ferry times."])
+        await self.quiet()
+
+        final = "The next ferry leaves at ten past two. Shall I add it to your plan?"
+        self.feed(final, iteration=2)
+        await self.spoken(3)
+        await self.finish(final)
+        self.assertEqual(self.transcripts()[2:], ["The next ferry leaves at ten past two.",
+                                                  "Shall I add it to your plan?"])
+        self.assertEqual(self.received, [])
+
+    async def test_failed_synthesis_hands_the_unspoken_rest_to_the_normal_path(self):
+        self.synthesize.side_effect = [PCM, b""]
+        self.feed(f"{S1} {S2} Leave")
+        await self.spoken(1)
+        await self.quiet()
+        await self.finish()
+        self.assertEqual(self.received, [f"{S2} {S3}"])
+        self.assertEqual(self.transcripts(), [S1, f"{S2} {S3}"])
+
+    async def test_other_voice_provider_does_not_stream(self):
+        mod._uses_kokoro.return_value = False
+        self.feed(FULL)
+        await asyncio.sleep(0.02)
+        await self.finish()
+        self.synthesize.assert_not_called()
+        self.assertEqual(self.received, [FULL])
+
+    async def test_model_thread_delta_reaches_the_loop_with_its_turn_context(self):
+        self.worker._event_loop = asyncio.get_running_loop()
+        context = contextvars.copy_context()
+        seen = []
+        def synthesize(text):
+            seen.append(mod.active_turn.get())
+            return PCM
+        self.synthesize.side_effect = synthesize
+        for variable in (mod.active_room, mod.active_turn):
+            variable.set(None)
+        scheduled = await asyncio.to_thread(
+            context.run, self.worker.schedule_reply_text, self.event, 1, S1 + " With")
+        self.assertTrue(scheduled)
+        await self.spoken(1)
+        self.assertEqual(seen, [self.event])
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

@@ -53,6 +53,50 @@ privacy change or superseding turn discards pending continuation audio.
 If the continuation fails or is still unavailable four seconds after the
 opening is queued, the spoken answer may stop early.
 
+### Streamed speech and first-response reasoning
+
+With a Kokoro profile, a voice reply is spoken while the model is still
+writing it. The plugin's `on_stream_delta` hook passes model text to the
+room's adapter, which cuts it into sentences (`speech_stream.py`), synthesizes
+each completed sentence in the turn's profile and plays the passages in one
+speaking session. The first passage may end at a clause break so that speech
+starts sooner; later passages take every sentence that completed while the
+synthesizer was busy. Each passage is logged as agent speech when it starts.
+
+The final response stays authoritative. When Hermes delivers it, the adapter
+compares it with the sentences already committed to speech and speaks only
+the remainder. If the final text does not continue what was streamed, it is
+spoken in full by the path described above. A sentence containing markup,
+reasoning tags, code or anything the output filter would change stops
+streaming for that model response, and the sanitized final text is spoken
+instead. Text spoken before a tool call is not repeated when Hermes sends the
+same text as an interim update. Typed turns, other speech providers and map
+reminders are not streamed. An interruption, push-to-talk or a newer turn
+stops streamed speech, and the rest of that reply stays unspoken. To turn
+streaming off, set `platforms.livekit.extra.audio.stream_speech` to `false`.
+Registering the stream hook makes Hermes request streamed model responses on
+every platform of this gateway.
+
+The first model call of a voice turn decides how long the speaker waits, so
+the `llm_request` middleware lowers its reasoning effort to
+`platforms.livekit.extra.reasoning.voice_turn` (default `low`; the value
+must be an effort the model accepts, and an empty value turns this off).
+Calls that follow only lookups stay at that effort too: `get_*`, `search_*`,
+`inspect_*`, `list_*`, `find_*`, `read_*`, web search and extract, skill
+viewing and the tool-search bridge. Once the turn has called any other tool,
+such as saving or confirming an itinerary draft, delegating work or running
+code, the remaining calls use the configured `agent.reasoning_effort`. So do
+typed turns and turns whose speaker asks for careful thought ("think it
+through", "take your time", "step by step", "a detailed plan"). The effort is
+never raised. The log line `Streamed reply: first passage` marks the start of
+streamed synthesis.
+
+The platform hint asks the model to say one short sentence about what it is
+checking before the first lookup of a spoken turn, to make independent
+lookups in one step and to call `search_destination_knowledge` without first
+describing it. Hermes delivers that sentence as an interim update, so the
+speaker hears a reply while the lookups run.
+
 The adapter logs STT queue and decode time, context preparation time and
 voice input to first audio frame in milliseconds. The last measure starts
 when the completed recording reaches the adapter and ends at the first
@@ -646,6 +690,8 @@ A useful call check is:
 
 - `adapter.py` — LiveKit transport, media, voice activity, hooks, and tools.
 - `__init__.py` — Hermes plugin registration and lifecycle hooks.
+- `speech_stream.py` — sentence splitting for streamed speech and the
+  first-response reasoning policy (text logic only).
 - `transcript_store.py` — persists finalized meeting speech into the domain
   database (`mira_transcript_segment`) for both the adapter's automatic
   current-room context and the hermes-mira-context MCP server's

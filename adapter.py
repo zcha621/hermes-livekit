@@ -14,7 +14,7 @@ Requires:
 
 import asyncio
 import copy
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 import hashlib
 import io
 import json
@@ -43,7 +43,13 @@ try:
     from . import destination_knowledge, travel_guide
     from .context_budget import bounded_json, excerpt, map_evidence, transcript_evidence
     from .service_access import MeetingServiceAccess, meeting_service_method, room_service_call, service_env as _service_getenv
+    from .speech_stream import (
+        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, remaining_after, speakable, split_passages,
+    )
 except ImportError:
+    from speech_stream import (
+        CHUNK_MAX_CHARS, SentenceStream, is_unsafe, remaining_after, speakable, split_passages,
+    )
     from context_tools import active_room, active_turn
     from itinerary_context import load_workspace, planning_prompt
     import destination_knowledge
@@ -145,6 +151,13 @@ DEFAULT_SILENCE_THRESHOLD_SECONDS = 0.7
 DEFAULT_MIN_SPEECH_DURATION_SECONDS = 0.3
 DEFAULT_RMS_SILENCE_FLOOR = 50
 DEFAULT_STANDALONE_WAKE_FOLLOWUP_SECONDS = 5.0
+# Streamed replies: a speaking session ends after this much silence from the
+# model (it resumes with the next sentence), never waits longer than this for
+# one passage, and a turn's sentence worker never outlives this bound.
+DEFAULT_FIRST_RESPONSE_EFFORT = "low"
+STREAM_REPLY_IDLE_SECONDS = 3.0
+STREAM_REPLY_PASSAGE_SECONDS = 30.0
+STREAM_REPLY_MAX_SECONDS = 180.0
 POLL_INTERVAL = 0.2               # silence check interval when active
 IDLE_POLL_INTERVAL = 2.0          # silence check interval when no remote participants
 DEFAULT_VIDEO_SAMPLE_INTERVAL_SECONDS = 1.0
@@ -301,6 +314,15 @@ def _install_runner_voice_preparation(runner) -> None:
             logger.info("Suppressed LiveKit auto-voice without an active room turn")
             return
         script = worker.prepare_tts_text(text)
+        reply = (getattr(event, "_livekit_reply_stream", None)
+                 or getattr(active_turn.get(), "_livekit_reply_stream", None))
+        if reply is not None and reply.worker is worker:
+            # Sentences already spoken while the model was writing are not repeated.
+            outcome = await reply.finish(script, text) if script else await reply.close()
+            if outcome is True:
+                return
+            if isinstance(outcome, str):
+                script = outcome
         if not script:
             return
         generation = worker._speech_generation
@@ -515,6 +537,265 @@ class _WalkingPlayback(NamedTuple):
     current: Callable[[], bool]
 
 
+class _ReplyStream:
+    """Speak one turn's reply sentence by sentence while the model writes it.
+
+    Stream deltas become sentences, a single worker synthesizes them ahead of
+    playback, and ``play_tts`` plays the ready passages in one speaking
+    session. The final response remains authoritative: ``finish`` compares it
+    with what was committed to speech and speaks only what is still missing.
+    """
+
+    def __init__(self, worker: "LiveKitAdapter", turn: Any) -> None:
+        self.worker = worker
+        self.turn = turn
+        self.generation = worker._speech_generation
+        self.created = time.monotonic()
+        self.iteration: Any = None
+        self.splitter = SentenceStream()
+        self.muted = False                       # this model response continues in the final path
+        self.sentences: list[tuple[Any, str]] = []   # complete, not yet synthesized
+        self.spoken: Dict[Any, list[str]] = {}       # committed to synthesis, per model response
+        self.played: Dict[Any, list[str]] = {}       # reached the room, per model response
+        self.ready: asyncio.Queue = asyncio.Queue()
+        self.wake = asyncio.Event()
+        self.busy = False
+        self.hold = False          # a tool started: let the current speaking session end
+        self.final = False         # the final response has been reconciled
+        self.drained = False       # every final passage was handed to playback
+        self.finalized = False     # a speaking session closed the turn
+        self.resolved = False      # the final reply was reconciled or streaming was closed
+        self.stopped = False
+        self.interrupted = False
+        self.failed = False
+        self.source_text = ""
+        self.synthesis: Optional[asyncio.Task] = None
+        self.player: Optional[asyncio.Task] = None
+
+    # -- intake -----------------------------------------------------------
+
+    def add(self, iteration: Any, delta: str) -> None:
+        if self.final or self.stopped:
+            return
+        if self.generation != self.worker._speech_generation:
+            # The traveller interrupted or pressed to talk; the normal path owns what follows.
+            self.stopped = True
+            self.wake.set()
+            return
+        if iteration != self.iteration:
+            self.iteration = iteration
+            self.splitter = SentenceStream()
+            self.muted = False
+        self.hold = False
+        if self.muted:
+            return
+        for raw in self.splitter.feed(delta):
+            text = speakable(raw)
+            if is_unsafe(raw) or _meeting_output_text(raw) != raw or _meeting_output_text(text) != text:
+                self.muted = True
+                return
+            if re.search(r"\w", text):
+                self.sentences.append((iteration, text))
+        if self.sentences:
+            self.wake.set()
+            if self.synthesis is None:
+                self.synthesis = asyncio.create_task(self._synthesize())
+
+    def mute(self, iteration: Any) -> None:
+        """Leave the rest of this model response to the final path."""
+        if iteration != self.iteration:
+            self.iteration = iteration
+            self.splitter = SentenceStream()
+        self.muted = True
+
+    def pause(self) -> None:
+        """A tool is starting; an unfinished sentence arrives as an interim message."""
+        self.splitter = SentenceStream()
+        self.hold = True
+
+    def unspoken(self, text: str) -> Optional[str]:
+        """What streaming has not yet said of ``text``; ``None`` when it said none of it."""
+        script = speakable(text)
+        for iteration in reversed(list(self.spoken)):
+            joined = " ".join(self.spoken[iteration])
+            rest = remaining_after(script, joined) if joined else None
+            if rest is not None:
+                return rest
+        return None
+
+    # -- synthesis and playback -------------------------------------------
+
+    async def _synthesize(self) -> None:
+        worker = self.worker
+        try:
+            if not await asyncio.to_thread(_uses_kokoro):
+                self.stopped = True
+                return
+            while True:
+                while not self.sentences:
+                    if self.final or self.stopped:
+                        return
+                    self.wake.clear()
+                    try:
+                        await asyncio.wait_for(self.wake.wait(), STREAM_REPLY_MAX_SECONDS)
+                    except asyncio.TimeoutError:
+                        self.stopped = True
+                        return
+                if self.stopped:
+                    return
+                iteration, text = self.sentences.pop(0)
+                # The first passage goes out alone; later ones take every sentence
+                # that completed while the synthesizer was busy.
+                while (self.spoken and self.sentences and self.sentences[0][0] == iteration
+                       and len(text) + 1 + len(self.sentences[0][1]) <= CHUNK_MAX_CHARS):
+                    text += " " + self.sentences.pop(0)[1]
+                if not self.spoken:
+                    worker._tool_ack_pending = False
+                    worker._conversation_update_seen = True
+                    logger.info("[%s] Streamed reply: first passage (%d chars) %.0f ms after its first text",
+                                worker.name, len(text), (time.monotonic() - self.created) * 1000)
+                self.spoken.setdefault(iteration, []).append(text)
+                self.busy = True
+                try:
+                    pcm = await asyncio.to_thread(worker._synthesize_continuation, text)
+                finally:
+                    self.busy = False
+                if self.stopped:
+                    return
+                if not pcm:
+                    self.failed = self.stopped = True
+                    logger.warning("[%s] Streamed reply synthesis unavailable", worker.name)
+                    return
+                self.ready.put_nowait((iteration, text, pcm))
+                self._start_player()
+        finally:
+            self.ready.put_nowait(None)
+            self._start_player()
+
+    def _start_player(self) -> None:
+        if self.player is None or self.player.done():
+            self.player = asyncio.create_task(self._play())
+            self.player.add_done_callback(self._player_done)
+
+    def _player_done(self, task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            logger.debug("[%s] Streamed reply playback failed", self.worker.name, exc_info=task.exception())
+        if not self.ready.empty() and not self.drained:
+            self._start_player()
+
+    async def _play(self) -> None:
+        while True:
+            try:
+                item = self.ready.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            if item is None:
+                self.drained = True
+                return
+            if self.stopped and not self.final:
+                continue
+            iteration, text, pcm = item
+            await self.worker.play_tts(
+                self.worker._room_name, "", caption=text,
+                metadata={"_interim_send": True}, stream=(self, iteration, pcm),
+            )
+            if self.drained:
+                return
+
+    async def next(self, interrupt: asyncio.Event) -> Optional[tuple[Any, str, bytes]]:
+        """The next ready passage of the running speaking session, or ``None`` to end it."""
+        waited = 0.0
+        deadline = time.monotonic() + STREAM_REPLY_PASSAGE_SECONDS
+        while not self.interrupted and time.monotonic() < deadline:
+            try:
+                item = self.ready.get_nowait()
+            except asyncio.QueueEmpty:
+                item = False
+            if item is None:
+                self.drained = True
+                return None
+            if item:
+                return item
+            if interrupt.is_set():
+                return None
+            # Wait while speech is on its way; stop once the model is busy elsewhere.
+            expected = self.busy or bool(self.sentences) or self.final
+            if not expected and (self.hold or waited >= STREAM_REPLY_IDLE_SECONDS):
+                return None
+            await asyncio.sleep(0.02)
+            waited = 0.0 if expected else waited + 0.02
+        return None
+
+    def playback_ended(self, *, interrupted: bool) -> None:
+        if interrupted:
+            self.interrupted = self.stopped = True
+            self.sentences.clear()
+            self.wake.set()
+
+    # -- reconciliation ---------------------------------------------------
+
+    async def finish(self, script: str, source_text: str) -> Union[bool, str, None]:
+        """Reconcile the final reply with streamed speech.
+
+        ``True``: speech is complete (or deliberately cut short) and nothing
+        more should be spoken. A string: speak this remainder the normal way.
+        ``None``: nothing of this reply was streamed; speak it the normal way.
+        """
+        worker = self.worker
+        if self.final:
+            return True
+        self.resolved = True
+        matched, rest = None, None
+        for iteration in reversed(list(self.spoken)):
+            joined = " ".join(self.spoken[iteration])
+            rest = remaining_after(script, joined) if joined else None
+            if rest is not None:
+                matched = iteration
+                break
+        if matched is None:
+            await self.close()
+            return None
+        if self.interrupted or self.generation != worker._speech_generation:
+            await self.close()
+            if self.interrupted:
+                # The cut-short speaking session already closed out the turn.
+                worker._last_spoken_source = source_text
+            return True
+        if self.failed:
+            await self.close()
+            return remaining_after(script, " ".join(self.played.get(matched, []))) or True
+        worker._finish_tool_acknowledgement_turn()
+        self.sentences = [(matched, passage) for passage in split_passages(rest)]
+        self.source_text = source_text
+        self.final = True
+        self.hold = False
+        self.wake.set()
+        await self._settle()
+        if (not self.finalized and not self.interrupted
+                and self.played.get(matched) == self.spoken.get(matched)):
+            # Every passage had already played when the final text arrived.
+            worker._last_spoken_source = source_text
+            worker._finish_invoked_turn()
+            await worker._set_agent_state("idle", force=True)
+        return True
+
+    async def _settle(self) -> None:
+        if self.synthesis is not None:
+            await asyncio.gather(self.synthesis, return_exceptions=True)
+        while self.player is not None and not self.player.done():
+            await asyncio.gather(self.player, return_exceptions=True)
+            await asyncio.sleep(0)
+
+    async def close(self) -> None:
+        """Stop streaming; a passage that is already playing finishes."""
+        self.resolved = True
+        if not self.final:
+            self.stopped = True
+            self.sentences.clear()
+            self.wake.set()
+        await self._settle()
+
+
 class LiveKitAdapter(BasePlatformAdapter):
     """LiveKit voice adapter using WebRTC.
 
@@ -571,6 +852,14 @@ class LiveKitAdapter(BasePlatformAdapter):
             else {}
         )
         self._overlap_speech = self._config_bool(audio_config.get("overlap_speech"), True)
+        # Speak each sentence as the model finishes writing it.
+        self._stream_speech = self._config_bool(audio_config.get("stream_speech"), True)
+        reasoning_config = extra.get("reasoning") if isinstance(extra.get("reasoning"), dict) else {}
+        # Reasoning effort of a voice turn's conversational model calls: the
+        # first one and those that follow only lookups. "" keeps the configured
+        # effort, which always applies once the turn uses any other tool.
+        self._first_response_effort = str(
+            reasoning_config.get("voice_turn", DEFAULT_FIRST_RESPONSE_EFFORT) or "").strip().lower()
         self._silence_threshold_seconds = self._positive_float(
             audio_config.get("silence_threshold_seconds"),
             DEFAULT_SILENCE_THRESHOLD_SECONDS,
@@ -2793,6 +3082,54 @@ class LiveKitAdapter(BasePlatformAdapter):
             if output_path and os.path.isfile(output_path):
                 os.unlink(output_path)
 
+    def stream_reply_text(self, turn: Any, iteration: Any, delta: str) -> None:
+        """Feed model text to the turn's streamed speech. Runs on the adapter loop."""
+        if (not self._stream_speech or not self._running or turn is None or not delta
+                or getattr(turn, "_livekit_text_only", False)
+                or getattr(turn, "_livekit_map_reminder", False)
+                or getattr(turn, "_livekit_reply_closed", False)):
+            return
+        reply = getattr(turn, "_livekit_reply_stream", None)
+        if reply is not None and reply.worker is not self:
+            return
+        chat_id = str(getattr(getattr(turn, "source", None), "chat_id", "") or "")
+        unavailable = (self._room is None or self._audio_source is None
+                       or bool(self._push_to_talk_sessions)
+                       or not self._should_auto_tts_for_chat(chat_id))
+        if unavailable or getattr(turn, "_livekit_stream_skipped", None) == iteration:
+            # A model response is streamed from its first word or not at all;
+            # the final path speaks whatever streaming did not.
+            turn._livekit_stream_skipped = iteration
+            if reply is not None:
+                reply.mute(iteration)
+            return
+        if reply is None:
+            reply = turn._livekit_reply_stream = _ReplyStream(self, turn)
+        reply.add(iteration, delta)
+
+    def schedule_reply_text(self, turn: Any, iteration: Any, delta: str) -> bool:
+        """Hand a stream delta from a Hermes worker thread to the adapter loop.
+
+        The caller's context carries the turn's profile scope, so the speech
+        it starts is synthesized with that profile's voice.
+        """
+        loop = self._event_loop
+        if not self._stream_speech or loop is None or not loop.is_running() or self._room is None:
+            return False
+        loop.call_soon_threadsafe(
+            self.stream_reply_text, turn, iteration, delta, context=copy_context())
+        return True
+
+    def pause_reply_stream(self, turn: Any) -> None:
+        """A tool is starting: let the current speaking session end."""
+        loop = self._event_loop
+        reply = getattr(turn, "_livekit_reply_stream", None)
+        if reply is not None and loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(reply.pause)
+
+    def first_response_effort(self) -> str:
+        return self._first_response_effort
+
     def _finish_tool_acknowledgement_turn(self) -> None:
         self._cancel_turn_ack_timer()
         self._tool_ack_generation += 1
@@ -3365,6 +3702,11 @@ class LiveKitAdapter(BasePlatformAdapter):
                 await super()._process_message_background(event, session_key)
         finally:
             worker._finish_tool_acknowledgement_turn()
+            reply = getattr(event, "_livekit_reply_stream", None)
+            if reply is not None:
+                event._livekit_reply_stream = None
+                event._livekit_reply_closed = True
+                await reply.close()
             await worker._finish_map_recommendation(event)
             active_turn.reset(turn_token)
             _text_only_turn.reset(text_token)
@@ -5358,12 +5700,21 @@ class LiveKitAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.debug("[%s] Data channel send failed (non-critical): %s", self.name, e)
 
+        reply = getattr(active_turn.get(), "_livekit_reply_stream", None)
+        if reply is not None and reply.worker is not self:
+            reply = None
         if interim:
-            await self._record_agent_transcript(
-                content, kind="acknowledgement" if (metadata or {}).get("tool_acknowledgement") else "commentary",
-                publish_standard=False,
-            )
-            if self._should_auto_tts_for_chat(chat_id):
+            # An update the model streamed was spoken and logged sentence by
+            # sentence; only an unfinished last sentence is still owed.
+            streamed = reply.unspoken(content) if reply is not None else None
+            if streamed is not None:
+                content = streamed
+            if content:
+                await self._record_agent_transcript(
+                    content, kind="acknowledgement" if (metadata or {}).get("tool_acknowledgement") else "commentary",
+                    publish_standard=False,
+                )
+            if content and self._should_auto_tts_for_chat(chat_id):
                 task = asyncio.create_task(self._speak_conversation_update(
                     content, self._tool_ack_generation,
                 ))
@@ -5377,6 +5728,12 @@ class LiveKitAdapter(BasePlatformAdapter):
         # transcription channel). This still runs if best-effort text delivery
         # failed, because the room transcript is the source of future context.
         if not (metadata or {}).get("non_conversational"):
+            if reply is not None and not reply.resolved and not _text_only_turn.get():
+                # The gateway sent no voice reply for this turn: complete the
+                # sentences that streaming began, or stop its worker.
+                script = self.prepare_tts_text(original_content)
+                self._prepared_tts_source = self._prepared_tts_text = ""
+                await (reply.finish(script, original_content) if script else reply.close())
             if _text_only_turn.get() or original_content != self._last_spoken_source:
                 # No play_tts call accompanied this content, so nothing else
                 # will close out the turn -- do it here as a fallback.
@@ -5429,13 +5786,19 @@ class LiveKitAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
         caption: Optional[str] = None,
         *, walking: Optional[_WalkingPlayback] = None,
+        stream: Optional[tuple["_ReplyStream", Any, bytes]] = None,
     ) -> SendResult:
-        """Play TTS audio into the LiveKit room via the published audio track."""
+        """Play TTS audio into the LiveKit room via the published audio track.
+
+        ``stream`` carries the first ready passage of a streamed reply; the
+        session then keeps playing that reply's passages as they are ready.
+        """
         if _text_only_turn.get():
             return SendResult(success=True)
         if not self._audio_source or not self._room:
             return SendResult(success=False, error="Not connected to room")
 
+        reply, passage_iteration, passage_pcm = stream or (None, None, b"")
         notice = (metadata or {}).get("non_conversational")
         interim = bool((metadata or {}).get("_interim_send"))
         acknowledgement = (metadata or {}).get("tool_acknowledgement")
@@ -5456,6 +5819,7 @@ class LiveKitAdapter(BasePlatformAdapter):
 
         prepared_generation = _prepared_voice_generation.get()
         speech_generation = (
+            reply.generation if reply else
             verified[3] if verified else
             prepared_generation[1] if prepared_generation and prepared_generation[0] is self
             else self._speech_generation
@@ -5483,7 +5847,7 @@ class LiveKitAdapter(BasePlatformAdapter):
                 rest = verified[4] if verified and len(verified) > 4 and script == verified[1] else ""
                 if rest and not (notice or interim or acknowledgement):
                     continuation = asyncio.create_task(asyncio.to_thread(self._synthesize_continuation, rest))
-                pcm_data = walking.pcm if walking else await asyncio.to_thread(
+                pcm_data = walking.pcm if walking else passage_pcm if reply else await asyncio.to_thread(
                     self._decode_audio_to_pcm, audio_path
                 )
                 if not pcm_data:
@@ -5524,7 +5888,9 @@ class LiveKitAdapter(BasePlatformAdapter):
                             await self._record_agent_transcript(spoken_text, kind=kind)
                         if not notice and not interim:
                             self._last_spoken_source = source_text
-                    if not walking:
+                        if reply:
+                            reply.played.setdefault(passage_iteration, []).append(spoken_text)
+                    if not walking and not reply:
                         self._prepared_tts_source = ""
                         self._prepared_tts_text = ""
 
@@ -5554,8 +5920,8 @@ class LiveKitAdapter(BasePlatformAdapter):
                             samples_per_channel=samples_per_frame,
                         )
                         await self._audio_source.capture_frame(frame)
-                        if offset == 0 and not (interim or acknowledgement or notice):
-                            turn = active_turn.get()
+                        if offset == 0 and (reply or not (interim or acknowledgement or notice)):
+                            turn = reply.turn if reply else active_turn.get()
                             started = getattr(turn, "_livekit_voice_started", None)
                             if started is not None:
                                 logger.info("[%s] Voice input to first frame %.0f ms", self.name,
@@ -5576,7 +5942,31 @@ class LiveKitAdapter(BasePlatformAdapter):
                             continuation = None
                             await self._record_agent_transcript(rest, kind="speech")
                             pcm_data, offset = following, 0
+                        elif offset >= len(pcm_data) and reply:
+                            passage = await reply.next(self._playback_interrupt)
+                            if (not passage or self._playback_interrupt.is_set()
+                                    or speech_generation != self._speech_generation
+                                    or privacy_generation != self._privacy.generation
+                                    or turn_generation != self._invoked_turn_generation
+                                    or self._push_to_talk_sessions):
+                                break
+                            passage_iteration, spoken_text, pcm_data = passage
+                            offset = 0
+                            reply.played.setdefault(passage_iteration, []).append(spoken_text)
+                            await self._record_agent_transcript(spoken_text, kind="speech")
 
+                    if reply:
+                        # Final once the last passage of the reconciled reply has played.
+                        cut_short = (self._playback_interrupt.is_set()
+                                     or speech_generation != self._speech_generation
+                                     or privacy_generation != self._privacy.generation)
+                        reply.playback_ended(interrupted=cut_short)
+                        complete = reply.final and reply.drained and not cut_short
+                        # Like any reply, one that is cut short closes out its turn.
+                        interim = not (complete or cut_short)
+                        if complete:
+                            reply.finalized = True
+                            self._last_spoken_source = reply.source_text
                     if not self._playback_interrupt.is_set():
                         wait_for_playout = getattr(self._audio_source, "wait_for_playout", None)
                         if wait_for_playout is not None:

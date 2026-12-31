@@ -1,0 +1,253 @@
+"""Sentence streaming and the realtime reasoning policy for LiveKit voice turns.
+
+A spoken reply used to wait for the whole model response and then for the
+synthesis of its opening passage. These helpers let the adapter start speaking
+the first sentence while the model is still writing the rest, and keep the
+first model call of a voice turn on a light reasoning effort.
+
+Pure text logic only: no LiveKit, Hermes, audio or network imports.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Optional
+
+# The first passage decides how soon the traveller hears anything, so it may
+# end at a clause; later passages always end at a sentence.
+FIRST_CLAUSE_MIN_CHARS = 28
+SENTENCE_MIN_CHARS = 12
+CHUNK_MAX_CHARS = 260
+# Letters and digits that identify the end of spoken text inside a changed final reply.
+SPOKEN_TAIL_CHARS = 24
+
+_ABBREVIATION_RE = re.compile(
+    r"(?:\b(?:[a-z]|dr|mr|mrs|ms|st|mt|rd|ave|prof|vs|etc|no|approx|e\.g|i\.e)\.)$", re.I)
+_LIST_NUMBER_RE = re.compile(r"(?:^|\s)\d{1,2}\.$")
+# Terminal punctuation, optional closing quotes or brackets, then whitespace
+# and the first character of what follows.
+_SENTENCE_END_RE = re.compile(r"[.!?…]+[\"'”’)\]]*(\s+)(?=\S)")
+_CLAUSE_END_RE = re.compile(r"[,;:—–](\s+)(?=\S)")
+_LINE_END_RE = re.compile(r"[ \t]*\n\s*(?=\S)")
+# Material the final-reply sanitizer handles with whole-text rules. Seeing any
+# of it stops streaming for the reply; the complete text is spoken afterwards.
+_UNSAFE_RE = re.compile(r"```|<|>|\bMEDIA:")
+_SPOKEN_END = " \t\r\n.,;:!?…\"'”’)]—–-"
+
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+DELIBERATE_REQUEST_RE = re.compile(
+    r"\b(?:think(?:ing)?\s+(?:(?:it|this|that|about\s+(?:it|this|that))\s+)?"
+    r"(?:through|over|carefully|hard|deeply|step\s+by\s+step)"
+    r"|take\s+your\s+time|step[\s-]+by[\s-]+step|in\s+(?:great\s+)?detail"
+    r"|(?:detailed|thorough|careful)\s+(?:plan|itinerary|comparison|analysis|answer|research)"
+    r"|(?:carefully|thoroughly)\s+(?:plan|compare|consider|analy[sz]e|check|research)"
+    r"|deep\s+dive)\b",
+    re.I,
+)
+
+
+def speakable(text: str) -> str:
+    """Remove visual-only syntax from one passage, as the final-reply path does."""
+    text = re.sub(r"`[^`]+`", "", str(text or ""))
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"(?:~|/|[A-Z]:\\)[\w./\\-]+", "", text)
+    text = re.sub(r"[*_`#\[\]()]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def is_unsafe(text: str) -> bool:
+    return bool(_UNSAFE_RE.search(str(text or "")))
+
+
+class SentenceStream:
+    """Turn text deltas into complete sentences as soon as each one ends."""
+
+    def __init__(self, *, first_clause: bool = True) -> None:
+        self._pending = ""
+        self._first = first_clause
+
+    def feed(self, delta: str) -> list[str]:
+        self._pending = (self._pending + str(delta or "")).lstrip()
+        sentences: list[str] = []
+        while True:
+            cut = self._boundary()
+            if cut is None:
+                return sentences
+            end, resume = cut
+            sentence = self._pending[:end].strip()
+            self._pending = self._pending[resume:]
+            if sentence:
+                sentences.append(sentence)
+                self._first = False
+
+    def flush(self) -> str:
+        tail, self._pending = self._pending.strip(), ""
+        return tail
+
+    def _boundary(self) -> Optional[tuple[int, int]]:
+        """Earliest usable (end of sentence, start of the next) in the pending text."""
+        text = self._pending
+        candidates: list[tuple[int, int]] = []
+        for match in _SENTENCE_END_RE.finditer(text):
+            opening = text[:match.start(1)]
+            if len(opening.strip()) < SENTENCE_MIN_CHARS:
+                continue
+            # "Mt. Eden" and "e.g. this" continue the sentence; so does a list number.
+            if (_ABBREVIATION_RE.search(opening.rstrip("\"'”’)]")) or text[match.end()].islower()
+                    or _LIST_NUMBER_RE.search(opening)):
+                continue
+            candidates.append((match.start(1), match.end()))
+            break
+        for match in _LINE_END_RE.finditer(text):
+            if len(text[:match.start()].strip()) >= SENTENCE_MIN_CHARS:
+                candidates.append((match.start(), match.end()))
+                break
+        if self._first:
+            for match in _CLAUSE_END_RE.finditer(text):
+                if len(text[:match.start()].strip()) >= FIRST_CLAUSE_MIN_CHARS:
+                    candidates.append((match.start(1), match.end()))
+                    break
+        return min(candidates) if candidates else None
+
+
+def split_passages(text: str, limit: int = CHUNK_MAX_CHARS) -> list[str]:
+    """Split finished text at sentence ends into passages of at most ``limit``."""
+    stream = SentenceStream(first_clause=False)
+    sentences = stream.feed(str(text or ""))
+    tail = stream.flush()
+    if tail:
+        sentences.append(tail)
+    passages: list[str] = []
+    for sentence in sentences:
+        if passages and len(passages[-1]) + 1 + len(sentence) <= limit:
+            passages[-1] += " " + sentence
+        else:
+            passages.append(sentence)
+    return passages
+
+
+def remaining_after(script: str, spoken: str) -> Optional[str]:
+    """Return the part of ``script`` that follows ``spoken``.
+
+    Letters and digits are compared, so differences in spacing, markdown and
+    punctuation between a streamed passage and the final sanitized script do
+    not matter. A late divergence (the final text was edited near the end of
+    what was spoken) resumes at the next sentence. If the final text was
+    changed earlier but still contains the end of what was spoken, it resumes
+    after that, so speech is not repeated. ``None`` means ``script`` does not
+    continue ``spoken``.
+    """
+    script = str(script or "")
+    target = [char.lower() for char in str(spoken or "") if char.isalnum()]
+    if not target:
+        return script
+    matched = 0
+    for position, char in enumerate(script):
+        if not char.isalnum():
+            continue
+        if char.lower() != target[matched]:
+            if matched < 0.8 * len(target):
+                break
+            following = _SENTENCE_END_RE.search(script, position)
+            return script[following.end():] if following else ""
+        matched += 1
+        if matched == len(target):
+            return script[position + 1:].lstrip(_SPOKEN_END)
+    else:
+        # The script ended first: everything it contains was already spoken.
+        return ""
+    if len(target) < SPOKEN_TAIL_CHARS:
+        return None
+    positions = [index for index, char in enumerate(script) if char.isalnum()]
+    letters = "".join(script[index].lower() for index in positions)
+    found = letters.find("".join(target[-SPOKEN_TAIL_CHARS:]))
+    if found < 0:
+        return None
+    return script[positions[found + SPOKEN_TAIL_CHARS - 1] + 1:].lstrip(_SPOKEN_END)
+
+
+# Tools that only read. A turn made of these is still conversation; any other
+# tool (drafts, confirmations, delegation, code, files) is work to think about.
+LOOKUP_TOOLS = frozenset({
+    "tool_search", "tool_describe", "skill_view", "skills_list",
+    "web_search", "web_extract", "session_search",
+})
+LOOKUP_TOOL_PREFIXES = ("get_", "search_", "inspect_", "list_", "find_", "read_")
+BRIDGE_TOOL_CALL = "tool_call"
+
+
+def is_lookup_tool(name) -> bool:
+    name = str(name or "")
+    return name in LOOKUP_TOOLS or name.startswith(LOOKUP_TOOL_PREFIXES)
+
+
+def _called_names(name, arguments) -> list[str]:
+    """Tool names behind one call; Hermes's ``tool_call`` bridge carries the real ones."""
+    if str(name or "") != BRIDGE_TOOL_CALL:
+        return [str(name or "")]
+    try:
+        payload = json.loads(arguments) if isinstance(arguments, str) else arguments
+        names = [str(call.get("name") or "") for call in payload["calls"]]
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return [""]
+    return names or [""]
+
+
+def turn_tool_names(request) -> Optional[list[str]]:
+    """Tools called since the last user message; ``None`` for an unknown request shape.
+
+    Reads Responses ``input`` items and Chat Completions ``messages`` alike.
+    """
+    if not isinstance(request, dict):
+        return None
+    items = request.get("input") if isinstance(request.get("input"), list) else request.get("messages")
+    if not isinstance(items, list):
+        return None
+    names: list[str] = []
+    for item in reversed(items):
+        if not isinstance(item, dict):
+            return None
+        if item.get("role") == "user":
+            break
+        if item.get("type") == "function_call":
+            names += _called_names(item.get("name"), item.get("arguments"))
+        for call in item.get("tool_calls") or ():
+            function = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(function, dict):
+                return None
+            names += _called_names(function.get("name"), function.get("arguments"))
+    return names
+
+
+def first_response_request(
+    request: dict, *, api_call_count: int, effort: str, user_text: str = "",
+) -> Optional[dict]:
+    """Lower the reasoning effort of the conversational model calls of a voice turn.
+
+    The opening call decides between answering directly and starting a tool;
+    it is what the traveller waits on. Calls that follow only lookups are still
+    conversation and stay light. Once the turn has used any other tool, and
+    whenever the speaker asks for careful thought, the configured effort applies.
+    Returns the replacement request, or ``None`` to send it unchanged.
+    """
+    effort = str(effort or "").strip().lower()
+    if effort not in REASONING_EFFORTS:
+        return None
+    if int(api_call_count or 0) > 1:
+        used = turn_tool_names(request)
+        if not used or not all(is_lookup_tool(name) for name in used):
+            return None
+    reasoning = request.get("reasoning") if isinstance(request, dict) else None
+    if not isinstance(reasoning, dict):
+        return None
+    current = str(reasoning.get("effort") or "").strip().lower()
+    if current not in REASONING_EFFORTS:
+        return None
+    if REASONING_EFFORTS.index(current) <= REASONING_EFFORTS.index(effort):
+        return None
+    if DELIBERATE_REQUEST_RE.search(str(user_text or "")):
+        return None
+    updated = dict(request)
+    updated["reasoning"] = {**reasoning, "effort": effort}
+    return updated

@@ -1,5 +1,6 @@
 __init__.py
 adapter.py
+speech_stream.py
 check_runtime.py
 configure_event_cron.py
 configure_yaml.py
