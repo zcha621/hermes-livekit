@@ -12,6 +12,7 @@ from test_adapter import livekit_adapter as mod, make_adapter
 
 RATE = mod.SAMPLE_RATE * mod.NUM_CHANNELS * 2
 POLL_INTERVAL = mod.POLL_INTERVAL  # the tests below run the loop faster
+EARLY = mod.EARLY_TRANSCRIPT_SILENCE_SECONDS
 
 
 def speech(seconds):
@@ -86,9 +87,9 @@ class EarlyTranscriptionTests(IsolatedAsyncioTestCase):
 
     async def test_transcript_is_started_during_the_closing_silence_and_reused(self):
         await self.say(1.0)
-        await self.wait(0.2)
+        await self.wait(EARLY - 0.1)
         self.assertEqual(self.transcribed, [])
-        self.clock.now += 0.2
+        self.clock.now += 0.1
         await self.until(lambda: self.transcribed)
         self.assertEqual(self.finished, [])
         self.buffer.extend(silence(0.6))
@@ -103,11 +104,11 @@ class EarlyTranscriptionTests(IsolatedAsyncioTestCase):
 
     async def test_more_speech_replaces_the_early_transcript(self):
         await self.say(1.0)
-        self.clock.now += 0.4
+        self.clock.now += EARLY
         await self.until(lambda: self.transcribed)
         self.clock.now += 0.1
         await self.say(0.5)
-        self.clock.now += 0.4
+        self.clock.now += EARLY
         await self.until(lambda: len(self.transcribed) == 2)
         self.buffer.extend(silence(0.6))
         self.clock.now += 0.4
@@ -134,10 +135,10 @@ class EarlyTranscriptionTests(IsolatedAsyncioTestCase):
 
     async def test_a_one_syllable_reply_is_transcribed(self):
         await self.say(0.2)
-        self.buffer.extend(silence(0.3))
-        self.clock.now += 0.4
+        self.buffer.extend(silence(0.4))
+        self.clock.now += EARLY
         await self.until(lambda: self.transcribed)
-        self.buffer.extend(silence(0.3))
+        self.buffer.extend(silence(0.2))
         self.clock.now += 0.4
         await self.until(lambda: self.finished)
         self.assertEqual(self.finished, [(speech(0.2) + silence(0.2), {"transcript": "utterance 1"})])
@@ -145,6 +146,8 @@ class EarlyTranscriptionTests(IsolatedAsyncioTestCase):
     async def test_silence_is_checked_often_enough_to_time_it(self):
         # The wait for the end of an utterance runs long by up to one check interval.
         self.assertLessEqual(POLL_INTERVAL, 0.05)
+        # Shorter than this, the pause after the agent's name starts a recognition.
+        self.assertGreaterEqual(EARLY, 0.5)
         self.assertLess(mod.EARLY_TRANSCRIPT_SILENCE_SECONDS, self.worker._silence_threshold_seconds)
 
 
@@ -156,7 +159,7 @@ class EarlyTranscriptChoiceTests(IsolatedAsyncioTestCase):
         worker._transcribe_pcm = AsyncMock(return_value={"transcript": "early"})
         self.buffer = bytearray(speech(1.0) + silence(0.4))
 
-    def start(self, last_time=5.0, elapsed=0.4):
+    def start(self, last_time=5.0, elapsed=EARLY):
         self.worker._start_early_transcript("owner", self.buffer, last_time, elapsed)
         return self.worker._early_transcripts.get("owner", (None, None, 0, None, 0))[3]
 

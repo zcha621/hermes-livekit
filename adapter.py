@@ -172,8 +172,10 @@ SLOW_SYNTHESIS_REFERENCE_CHARS = 80
 # A slow synthesizer still gets passages of at least this length.
 SLOW_PASSAGE_MIN_CHARS = 60
 # Transcription of an open-microphone utterance starts after this much silence,
-# before the silence threshold confirms that the speaker has finished.
-EARLY_TRANSCRIPT_SILENCE_SECONDS = 0.35
+# before the silence threshold confirms that the speaker has finished. A shorter
+# wait starts it at the pause after the agent's name and at commas: 0.35 s ran
+# two recognitions for almost every utterance and used up the allowance below.
+EARLY_TRANSCRIPT_SILENCE_SECONDS = 0.5
 EARLY_TRANSCRIPT_CHECK_SECONDS = 0.05  # window for finding speech the early transcript missed
 EARLY_TRANSCRIPTS_PER_UTTERANCE = 2    # pauses of one utterance that may start recognition
 STREAM_REPLY_PASSAGE_SECONDS = 30.0

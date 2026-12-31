@@ -142,7 +142,7 @@ request middleware does the same.
 
 An open-microphone utterance ends after `audio.silence_threshold_seconds` of
 silence. The plugin checks for it every 0.05 seconds, so each wait runs at
-most that much long. Transcription starts 0.35 seconds into that silence and its result is
+most that much long. Transcription starts 0.5 seconds into that silence and its result is
 used when the silence completes, so recognition time overlaps the wait. More
 speech makes the early transcript stale, and the utterance is transcribed
 again when it ends. At most two pauses of one utterance start recognition,
