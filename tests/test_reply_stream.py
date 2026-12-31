@@ -228,6 +228,16 @@ class ReplyStreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(seen, [self.event])
 
 
+class ImmediateSynthesisReplyStreamTests(ReplyStreamTests):
+    """The same behaviour when synthesis finishes before playback gets a turn."""
+
+    def setUp(self):
+        super().setUp()
+        async def immediately(function, *args, **kwargs):
+            return function(*args, **kwargs)
+        self.enterContext(patch.object(mod.asyncio, "to_thread", immediately))
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

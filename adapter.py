@@ -565,7 +565,8 @@ class _ReplyStream:
         self.drained = False       # every final passage was handed to playback
         self.finalized = False     # a speaking session closed the turn
         self.resolved = False      # the final reply was reconciled or streaming was closed
-        self.stopped = False
+        self.stopped = False       # no further sentences are accepted or synthesized
+        self.discarded = False     # passages not yet playing are dropped
         self.interrupted = False
         self.failed = False
         self.source_text = ""
@@ -692,7 +693,8 @@ class _ReplyStream:
             if item is None:
                 self.drained = True
                 return
-            if self.stopped and not self.final:
+            # A passage synthesized before a later one failed is still spoken.
+            if self.discarded and not self.final:
                 continue
             iteration, text, pcm = item
             await self.worker.play_tts(
@@ -707,6 +709,8 @@ class _ReplyStream:
         waited = 0.0
         deadline = time.monotonic() + STREAM_REPLY_PASSAGE_SECONDS
         while not self.interrupted and time.monotonic() < deadline:
+            if self.discarded and not self.final:
+                return None
             try:
                 item = self.ready.get_nowait()
             except asyncio.QueueEmpty:
@@ -728,7 +732,7 @@ class _ReplyStream:
 
     def playback_ended(self, *, interrupted: bool) -> None:
         if interrupted:
-            self.interrupted = self.stopped = True
+            self.interrupted = self.stopped = self.discarded = True
             self.sentences.clear()
             self.wake.set()
 
@@ -790,7 +794,7 @@ class _ReplyStream:
         """Stop streaming; a passage that is already playing finishes."""
         self.resolved = True
         if not self.final:
-            self.stopped = True
+            self.stopped = self.discarded = True
             self.sentences.clear()
             self.wake.set()
         await self._settle()
