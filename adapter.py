@@ -13,6 +13,7 @@ Requires:
 """
 
 import asyncio
+import collections
 import copy
 from contextvars import ContextVar, copy_context
 import hashlib
@@ -39,6 +40,7 @@ from typing import Any, Callable, Dict, NamedTuple, Optional, Union
 
 try:
     from .context_tools import active_room, active_turn
+    from .runtime_context import request_context_ready
     from .itinerary_context import load_workspace, planning_prompt
     from . import destination_knowledge, travel_guide
     from .context_budget import bounded_json, excerpt, map_evidence, transcript_evidence
@@ -53,6 +55,7 @@ except ImportError:
         split_passages,
     )
     from context_tools import active_room, active_turn
+    from runtime_context import request_context_ready
     from itinerary_context import load_workspace, planning_prompt
     import destination_knowledge
     import travel_guide
@@ -170,12 +173,19 @@ SLOW_SYNTHESIS_REFERENCE_CHARS = 80
 SLOW_PASSAGE_MIN_CHARS = 60
 # Transcription of an open-microphone utterance starts after this much silence,
 # before the silence threshold confirms that the speaker has finished.
-EARLY_TRANSCRIPT_SILENCE_SECONDS = 0.3
+EARLY_TRANSCRIPT_SILENCE_SECONDS = 0.35
 EARLY_TRANSCRIPT_CHECK_SECONDS = 0.05  # window for finding speech the early transcript missed
 EARLY_TRANSCRIPTS_PER_UTTERANCE = 2    # pauses of one utterance that may start recognition
 STREAM_REPLY_PASSAGE_SECONDS = 30.0
 STREAM_REPLY_MAX_SECONDS = 180.0
-POLL_INTERVAL = 0.2               # silence check interval when active
+# Silence is timed from the last check that heard speech, so every wait in the
+# utterance loop runs long by up to one interval.
+POLL_INTERVAL = 0.05              # silence check interval when active
+# Audio kept after the end of speech. When the event loop was busy the buffer
+# lags the clock, and cutting at the exact threshold would lose the last word.
+# The tail counts towards the minimum speech duration, as the slack of the
+# former 0.2 s check interval did, so a one-syllable reply is still heard.
+UTTERANCE_TAIL_SECONDS = 0.2
 IDLE_POLL_INTERVAL = 2.0          # silence check interval when no remote participants
 DEFAULT_VIDEO_SAMPLE_INTERVAL_SECONDS = 1.0
 DEFAULT_VIDEO_FRAME_MAX_AGE_SECONDS = 10.0
@@ -293,6 +303,12 @@ def _speech_parts(script: str) -> tuple[str, str]:
                     and _meeting_output_text(opening) == opening and _meeting_output_text(rest) == rest):
                 return opening, rest
     return script, ""
+
+
+def turn_prompt(event) -> str:
+    """Everything this plugin tells the model about a turn: the part in the channel prompt and the live part."""
+    parts = (getattr(event, "channel_prompt", ""), getattr(event, "_livekit_live_context", ""))
+    return "\n\n".join(text for text in (str(part or "").strip() for part in parts) if text)
 
 
 def _uses_kokoro():
@@ -940,6 +956,12 @@ class LiveKitAdapter(BasePlatformAdapter):
 
         audio_config = extra.get("audio") if isinstance(extra.get("audio"), dict) else {}
         vision_config = extra.get("vision") if isinstance(extra.get("vision"), dict) else {}
+        context_config = extra.get("context") if isinstance(extra.get("context"), dict) else {}
+        # Send each turn's live context with the model requests and keep the
+        # channel prompt unchanged between turns, so Hermes reuses its agent.
+        self._per_request_context = self._config_bool(context_config.get("per_request"), True)
+        # (message text, live context) of the latest turns, newest last.
+        self._live_contexts: collections.deque = collections.deque(maxlen=8)
         transcript_config = (
             extra.get("transcription")
             if isinstance(extra.get("transcription"), dict)
@@ -2881,8 +2903,7 @@ class LiveKitAdapter(BasePlatformAdapter):
         # Otherwise the load-time diag already names the reason (no-uuid /
         # no-agent-db-url / db-error / row-missing / row-inactive).
         meeting_context = (
-            personal_identity
-            + "LiveKit meeting context: the current speaker is "
+            "LiveKit meeting context: the current speaker is "
             + f"{display_name} (identity {identity}). "
             "Address the correct speaker and distinguish participants. "
             "Only produce the answer meant for the people in this meeting. "
@@ -2997,13 +3018,39 @@ class LiveKitAdapter(BasePlatformAdapter):
                     provenance = re.sub(r"sampled \d+ seconds", f"sampled {age} seconds", provenance)
                 contextual_prompt += "\n" + excerpt(provenance, 600)
         existing_prompt = str(getattr(event, "channel_prompt", "") or "").strip()
-        event.channel_prompt = (
-            f"{existing_prompt}\n\n{contextual_prompt}"
-            if existing_prompt
-            else contextual_prompt
-        )
+        if self._per_request_context and request_context_ready():
+            # The channel prompt is part of the system prompt, and Hermes builds a new
+            # agent whenever that changes. Only the speaker's identity stays there; what
+            # changes from turn to turn is delivered by the request middleware.
+            event.channel_prompt = "\n\n".join(
+                part for part in (existing_prompt, personal_identity.strip()) if part) or None
+            event._livekit_live_context = contextual_prompt
+            self._live_contexts.append((str(getattr(event, "text", "") or ""), contextual_prompt))
+        else:
+            contextual_prompt = personal_identity + contextual_prompt
+            event.channel_prompt = (
+                f"{existing_prompt}\n\n{contextual_prompt}"
+                if existing_prompt
+                else contextual_prompt
+            )
         setattr(event, "_livekit_invocation_checked", True)
         return True
+
+    def live_context_for(self, turn, user_text: str = "") -> str:
+        """The live context for a model request made during ``turn``.
+
+        A message that arrives while a turn is running is answered inside that
+        turn's task. It is recognized by its text and gets the context that
+        was read for it, which names its own speaker.
+        """
+        own = str(getattr(turn, "_livekit_live_context", "") or "")
+        text = str(getattr(turn, "text", "") or "")
+        if own and text and text in user_text:
+            return own
+        for text, context in reversed(self._live_contexts):
+            if text and text in user_text:
+                return context
+        return own
 
     def _agent_status_payload(self) -> Dict[str, Any]:
         invoked = self._conversation_is_active()
@@ -4588,9 +4635,9 @@ class LiveKitAdapter(BasePlatformAdapter):
                         self._start_early_transcript(identity, buf, last_time, elapsed_silence)
                         continue
 
-                    # Trim trailing silence from the buffer (keep only up to
-                    # SILENCE_THRESHOLD worth of trailing audio)
-                    silence_bytes = int(self._silence_threshold_seconds * SAMPLE_RATE * NUM_CHANNELS * 2)
+                    # Trim the closing silence, except for a short tail.
+                    silence_bytes = max(0, round(self._silence_threshold_seconds * SAMPLE_RATE)
+                                        - round(UTTERANCE_TAIL_SECONDS * SAMPLE_RATE)) * NUM_CHANNELS * 2
                     speech_end = max(0, buf_len - silence_bytes)
 
                     duration = speech_end / (SAMPLE_RATE * NUM_CHANNELS * 2)
@@ -4648,7 +4695,8 @@ class LiveKitAdapter(BasePlatformAdapter):
         if started >= EARLY_TRANSCRIPTS_PER_UTTERANCE or self._stt_lock.locked():
             return
         # Noise too short to count as speech is discarded when the silence completes.
-        if len(buf) / (SAMPLE_RATE * NUM_CHANNELS * 2) - elapsed_silence < self._min_speech_duration_seconds:
+        heard = len(buf) / (SAMPLE_RATE * NUM_CHANNELS * 2) - elapsed_silence + UTTERANCE_TAIL_SECONDS
+        if heard < self._min_speech_duration_seconds:
             return
         # The whole recording goes to recognition: its closing silence is harmless,
         # and cutting by elapsed time would lose words when audio arrives late.

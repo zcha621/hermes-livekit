@@ -759,11 +759,11 @@ class AsyncAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invoked.source.user_name, "Bob")
         self.assertIn(
             "Alice (user): We should find an accessible Rotorua walk",
-            invoked.channel_prompt,
+            livekit_adapter.turn_prompt(invoked),
         )
         self.assertIn(
             "Bob (user): Hermes, which option would suit us?",
-            invoked.channel_prompt,
+            livekit_adapter.turn_prompt(invoked),
         )
         self.assertEqual(invoked.text, "which option would suit us")
         user_events = [
@@ -1806,8 +1806,8 @@ class PersonalIdentityBlockTests(unittest.IsolatedAsyncioTestCase):
             ok = await adapter._prepare_invoked_event(event)
         self.assertTrue(ok)
         self.assertEqual(adapter._speaker_profile_diag, "applied")
-        self.assertIn("PERSONAL IDENTITY OVERRIDE", event.channel_prompt or "")
-        self.assertIn("Your name for this conversation: John", event.channel_prompt or "")
+        self.assertIn("PERSONAL IDENTITY OVERRIDE", livekit_adapter.turn_prompt(event))
+        self.assertIn("Your name for this conversation: John", livekit_adapter.turn_prompt(event))
 
     async def test_no_identity_block_when_row_missing(self):
         """Miss (no personal row) → no block, meeting context unchanged shape."""
@@ -1835,7 +1835,7 @@ class PersonalIdentityBlockTests(unittest.IsolatedAsyncioTestCase):
         ):
             ok = await adapter._prepare_invoked_event(event)
         self.assertTrue(ok)
-        self.assertNotIn("PERSONAL IDENTITY OVERRIDE", event.channel_prompt or "")
+        self.assertNotIn("PERSONAL IDENTITY OVERRIDE", livekit_adapter.turn_prompt(event))
 
 
 class RoomProfileSlugTests(unittest.IsolatedAsyncioTestCase):
@@ -2185,8 +2185,8 @@ class SharedMeetingContextIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(Path(event.media_urls[0]).read_bytes(), b"actual-phone-frame")
             for expected in ("visit the museum", "Remote traveller", "174.77", "Meet at the cafe",
                              "Harbour walk", "on-site Android phone"):
-                self.assertIn(expected, event.channel_prompt)
+                self.assertIn(expected, livekit_adapter.turn_prompt(event))
             state["tags"] = []
             followup = adapter._build_spoken_transcript_event("Any map updates?", "browser")
             self.assertTrue(await adapter._prepare_invoked_event(followup, force_invoke=True))
-            self.assertNotIn("Meet at the cafe", followup.channel_prompt)
+            self.assertNotIn("Meet at the cafe", livekit_adapter.turn_prompt(followup))

@@ -124,8 +124,25 @@ bridge's `tool_describe` description on every LiveKit turn, so the model can
 invoke it through `tool_call` at once (`KNOWN_TOOL_ARGUMENTS` in
 `__init__.py`). A request without the bridge is sent unchanged.
 
+Hermes keeps the agent of a conversation for as long as its system prompt
+stays the same, and builds a new one when it changes. The channel prompt is
+part of that system prompt, so only the speaker's identity block goes there.
+What changes from turn to turn (the speaker, the room evidence, the
+transcript, map, itinerary and guide notes) is sent with each model request
+by the same middleware, as a developer message just before the newest user
+message. The agent is then reused instead of being built for every turn,
+about 0.15 seconds on the CPU host, and the request up to that message
+repeats the previous turn's. A message that arrives while a turn is running
+gets the context that was read for it. A turn that Hermes starts by itself
+gets the context last sent for its session. Requests in another format than
+the Responses API get the context at the end of their system prompt. To put
+the whole context back into the channel prompt, set
+`platforms.livekit.extra.context.per_request` to `false`; a Hermes without
+request middleware does the same.
+
 An open-microphone utterance ends after `audio.silence_threshold_seconds` of
-silence. Transcription starts 0.3 seconds into that silence and its result is
+silence. The plugin checks for it every 0.05 seconds, so each wait runs at
+most that much long. Transcription starts 0.35 seconds into that silence and its result is
 used when the silence completes, so recognition time overlaps the wait. More
 speech makes the early transcript stale, and the utterance is transcribed
 again when it ends. At most two pauses of one utterance start recognition,

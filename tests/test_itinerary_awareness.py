@@ -33,10 +33,10 @@ class MeetingItineraryTests(IsolatedAsyncioTestCase):
                 event._livekit_text_only = bool(index % 2)
                 self.assertTrue(await adapter._prepare_invoked_event(event, force_invoke=True))
                 self.assertEqual(event._livekit_itinerary_version, snapshot["version"])
-                self.assertIn("no itinerary or planning-page visit is required", event.channel_prompt)
-                self.assertIn("save_itinerary_draft", event.channel_prompt)
-                self.assertIn('"draft":null' if snapshot["draft"] is None else 'Museum draft', event.channel_prompt)
-                self.assertIn('"itinerary":null' if snapshot["itinerary"] is None else 'Museum confirmed', event.channel_prompt)
+                self.assertIn("no itinerary or planning-page visit is required", mod.turn_prompt(event))
+                self.assertIn("save_itinerary_draft", mod.turn_prompt(event))
+                self.assertIn('"draft":null' if snapshot["draft"] is None else 'Museum draft', mod.turn_prompt(event))
+                self.assertIn('"itinerary":null' if snapshot["itinerary"] is None else 'Museum confirmed', mod.turn_prompt(event))
             self.assertEqual(post.call_count, 4)
             self.assertTrue(all(c.args[0]["source"]["user_id"] == "alice" for c in post.call_args_list))
 
@@ -45,7 +45,7 @@ class MeetingItineraryTests(IsolatedAsyncioTestCase):
         with patch("itinerary_tools._send_gateway_command", side_effect=RuntimeError("offline")):
             event = adapter._build_spoken_transcript_event("What is my plan?", "alice")
             await adapter._prepare_invoked_event(event, force_invoke=True)
-            self.assertIn("workspace is unavailable", event.channel_prompt)
+            self.assertIn("workspace is unavailable", mod.turn_prompt(event))
             self.assertIsNone(event._livekit_itinerary_version)
         adapter.source_connection_metadata = lambda _: {}
         with patch("itinerary_tools._send_gateway_command") as post:

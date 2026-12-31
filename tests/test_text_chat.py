@@ -125,12 +125,12 @@ class EventSuggestionTests(IsolatedAsyncioTestCase):
             }, 'owner')
             event = dispatch.await_args.args[0]
             self.assertTrue(event._livekit_text_only)
-            self.assertIn('https://organiser.example/event', event.channel_prompt)
-            self.assertNotIn('Invented client result', event.channel_prompt)
-            self.assertIn('Search date is not an event date', event.channel_prompt)
+            self.assertIn('https://organiser.example/event', mod.turn_prompt(event))
+            self.assertNotIn('Invented client result', mod.turn_prompt(event))
+            self.assertIn('Search date is not an event date', mod.turn_prompt(event))
             await adapter._handle_client_message({
                 'text': 'Tell me about these events', 'discovery_id': 'b' * 32,
             }, 'owner')
-            prompt = dispatch.await_args.args[0].channel_prompt
+            prompt = mod.turn_prompt(dispatch.await_args.args[0])
             self.assertIn('no longer available', prompt)
             self.assertNotIn('https://organiser.example/event', prompt)

@@ -27,7 +27,10 @@ try:
         MultiRoomLiveKitAdapter,
         check_livekit_requirements,
     )
-    from .speech_stream import first_response_request, known_arguments_request
+    from .runtime_context import remember_session_context, session_context, set_request_context_ready
+    from .speech_stream import (
+        first_response_request, known_arguments_request, last_user_text, live_context_request,
+    )
 except ImportError:  # Direct-file test and legacy entry-point compatibility.
     from adapter import (  # noqa: E402
         LIVE_ADAPTERS,
@@ -37,7 +40,10 @@ except ImportError:  # Direct-file test and legacy entry-point compatibility.
         MultiRoomLiveKitAdapter,
         check_livekit_requirements,
     )
-    from speech_stream import first_response_request, known_arguments_request
+    from runtime_context import remember_session_context, session_context, set_request_context_ready
+    from speech_stream import (
+        first_response_request, known_arguments_request, last_user_text, live_context_request,
+    )
 
 logger = logging.getLogger("gateway.platforms.livekit")
 
@@ -114,8 +120,27 @@ def _supported_reasoning_efforts(kwargs):
         return None
 
 
+def _turn_live_context(adapter, turn, request, session_id) -> str:
+    """The live meeting context that a LiveKit model request carries."""
+    context = ""
+    if turn is not None:
+        pick = getattr(adapter, "live_context_for", None)
+        context = (pick(turn, last_user_text(request)) if callable(pick)
+                   else str(getattr(turn, "_livekit_live_context", "") or ""))
+    session_id = str(session_id or "")
+    if context and session_id:
+        remember_session_context(session_id, context)
+    elif turn is None and session_id:
+        # A turn that Hermes starts by itself keeps the context of the last turn a participant started.
+        context = session_context(session_id)
+    return context
+
+
 def _voice_first_response_middleware(**kwargs):
     """Shorten the model's part of a LiveKit turn.
+
+    The turn's live meeting context travels with each request, so that the
+    system prompt stays the same and Hermes keeps the conversation's agent.
 
     Every meeting turn may call the destination search without a describe
     step. A spoken turn also keeps its conversational model calls on a light
@@ -128,9 +153,13 @@ def _voice_first_response_middleware(**kwargs):
     if str(kwargs.get("platform") or "").lower() != "livekit":
         return None
     adapter, turn = active_room.get(), active_turn.get()
-    if adapter is None or turn is None:
-        return None
     request, reasons = kwargs.get("request"), []
+    placed = live_context_request(request, _turn_live_context(adapter, turn, request, kwargs.get("session_id")))
+    if placed is not None:
+        request = placed
+        reasons.append("livekit_live_context")
+    if adapter is None or turn is None:
+        return {"request": request, "reason": "+".join(reasons)} if reasons else None
     described = known_arguments_request(request, KNOWN_TOOL_ARGUMENTS)
     if described is not None:
         request = described
@@ -472,6 +501,7 @@ def register(ctx) -> None:
     try:
         ctx.register_middleware("llm_request", _qwen_realtime_request_middleware)
         ctx.register_middleware("llm_request", _voice_first_response_middleware)
+        set_request_context_ready()
         ctx.register_hook("on_stream_delta", _on_stream_delta_hook)
         ctx.register_hook("pre_tool_call", _on_pre_tool_call_hook)
         ctx.register_hook("post_api_request", _on_post_api_request_hook)

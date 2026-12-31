@@ -55,7 +55,7 @@ class MapRecommendationTests(IsolatedAsyncioTestCase):
         event = self.worker.handle_message.call_args.args[0]
         for text in ("Waterfront cafe", "Original harbour plan", "Ferry booking", "Phone traveller",
                      "15:00", "174.76"):
-            self.assertIn(text, event.channel_prompt)
+            self.assertIn(text, mod.turn_prompt(event))
         self.assertEqual(event._map_reminder_text, "Alex left a new tag on the map. Would you like to take a look?")
         self.assertTrue(event._livekit_map_reminder)
         self.assertTrue(event._livekit_map_recommendation)
@@ -93,7 +93,7 @@ class MapRecommendationTests(IsolatedAsyncioTestCase):
         self.state["latest_location"]["longitude"] = 175.0
         await self.worker._check_map_recommendations()
         self.assertEqual(self.worker.handle_message.await_count, 2)
-        self.assertIn('175.0', self.worker.handle_message.call_args.args[0].channel_prompt)
+        self.assertIn('175.0', mod.turn_prompt(self.worker.handle_message.call_args.args[0]))
 
     async def test_speaking_busy_or_push_to_talk_defers_without_consuming(self):
         for attribute, busy, idle in [("_speaking_participants", {"owner"}, set()),

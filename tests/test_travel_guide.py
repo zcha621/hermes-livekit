@@ -191,7 +191,7 @@ class LiveGuideTests(IsolatedAsyncioTestCase):
             event = await self.prepare("Any nearby events?")
         for evidence in ("Harbour Festival", "Search date is not an event date", "A quiet nature walk",
                          '"speaker": "Jo"', '"minutes_until_start": 55', "protect fixed bookings"):
-            self.assertIn(evidence, event.channel_prompt)
+            self.assertIn(evidence, mod.turn_prompt(event))
         self.assertEqual(event._livekit_itinerary_version, "current")
         self.assertEqual(await self.worker._message_handler(event), "full turn")
 
@@ -200,7 +200,7 @@ class LiveGuideTests(IsolatedAsyncioTestCase):
             await self.prepare("Find me a locally made gift")
             self.worker._privacy.change(True)
             event = await self.prepare("Any nearby events?", "friend")
-            self.assertIn("Do not assume this speaker owns", event.channel_prompt)
+            self.assertIn("Do not assume this speaker owns", mod.turn_prompt(event))
             self.assertEqual(await self.worker._message_handler(event), "full turn")
             fetch.assert_not_called()
 
@@ -211,8 +211,8 @@ class LiveGuideTests(IsolatedAsyncioTestCase):
             with patch.object(mod, "TURN_CONTEXT_TIMEOUT_SECONDS", .15):
                 event = await self.prepare("What is my plan?")
             self.assertIsNone(event._livekit_itinerary_version)
-            self.assertIn("workspace is unavailable", event.channel_prompt)
-            self.assertIn("Pacific/Auckland", event.channel_prompt)
+            self.assertIn("workspace is unavailable", mod.turn_prompt(event))
+            self.assertIn("Pacific/Auckland", mod.turn_prompt(event))
         finally:
             release.set()
         await asyncio.sleep(0)

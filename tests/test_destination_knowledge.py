@@ -207,9 +207,9 @@ class TurnIntegrationTests(IsolatedAsyncioTestCase):
         room, text, position = self.fetch.call_args.args
         self.assertEqual((room, position), (self.worker._room_name, (-36.9545, 174.469)))
         self.assertIn("short walk", text)
-        self.assertIn("Curated destination records for this turn", event.channel_prompt)
-        self.assertIn("Kitekite Falls", event.channel_prompt)
-        self.assertIn("Closed after a slip", event.channel_prompt)
+        self.assertIn("Curated destination records for this turn", mod.turn_prompt(event))
+        self.assertIn("Kitekite Falls", mod.turn_prompt(event))
+        self.assertIn("Closed after a slip", mod.turn_prompt(event))
 
     async def test_stale_owner_gps_places_nobody_and_never_borrows_a_companions_fix(self):
         self.state["owner_location"] = dict(PIHA, is_stale=True)
@@ -219,11 +219,11 @@ class TurnIntegrationTests(IsolatedAsyncioTestCase):
     async def test_missing_coverage_or_a_failed_read_leaves_the_turn_unchanged(self):
         self.fetch.return_value = {"destinations": [], "places": []}
         event = await self.prepare("Any ideas?")
-        self.assertNotIn("Curated destination knowledge", event.channel_prompt)
+        self.assertNotIn("Curated destination knowledge", mod.turn_prompt(event))
         self.fetch.side_effect = RuntimeError("backend down")
         event = await self.prepare("Any ideas?")
-        self.assertNotIn("Curated destination knowledge", event.channel_prompt)
-        self.assertIn("Act as the owner's personal local guide", event.channel_prompt)
+        self.assertNotIn("Curated destination knowledge", mod.turn_prompt(event))
+        self.assertIn("Act as the owner's personal local guide", mod.turn_prompt(event))
 
     async def test_adapter_read_is_scoped_to_its_own_room(self):
         prompt = await asyncio.to_thread(self.worker._destination_knowledge_context, "a walk", (-36.9, 174.4))

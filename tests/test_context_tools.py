@@ -103,7 +103,7 @@ class ContextToolsTests(IsolatedAsyncioTestCase):
                 event = adapter._build_spoken_transcript_event(question, "phone")
                 self.assertTrue(await adapter._prepare_invoked_event(event, force_invoke=True))
                 for expected in ("Phone traveller", "Pacific/Auckland", "12:00:00", "Pre-planned museum visit", "independently of SOUL"):
-                    self.assertIn(expected, event.channel_prompt)
+                    self.assertIn(expected, mod.turn_prompt(event))
             self.assertEqual(fetch.call_count, 2)
 
 
@@ -215,9 +215,9 @@ class AutomaticVisualContextTests(IsolatedAsyncioTestCase):
             for path in event.media_urls:
                 self.addCleanup(Path(path).unlink, missing_ok=True)
             self.assertEqual([Path(path).read_bytes() for path in event.media_urls], [b"screen", b"camera"])
-            self.assertIn("Attached screen frame", event.channel_prompt)
-            self.assertIn("Attached camera frame", event.channel_prompt)
-            self.assertIn("presenter", event.channel_prompt)
+            self.assertIn("Attached screen frame", mod.turn_prompt(event))
+            self.assertIn("Attached camera frame", mod.turn_prompt(event))
+            self.assertIn("presenter", mod.turn_prompt(event))
             # Operator opt-out prevents automatic context capture.
             adapter._context_vision = False
             plain = adapter._build_spoken_transcript_event("What next?", "owner")

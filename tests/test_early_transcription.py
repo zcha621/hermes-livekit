@@ -11,6 +11,7 @@ from test_adapter import livekit_adapter as mod, make_adapter
 
 
 RATE = mod.SAMPLE_RATE * mod.NUM_CHANNELS * 2
+POLL_INTERVAL = mod.POLL_INTERVAL  # the tests below run the loop faster
 
 
 def speech(seconds):
@@ -94,7 +95,8 @@ class EarlyTranscriptionTests(IsolatedAsyncioTestCase):
         self.clock.now += 0.4
         await self.until(lambda: self.finished)
         await self.wait(1.0)
-        self.assertEqual(self.finished, [(speech(1.0), {"transcript": "utterance 1"})])
+        # The utterance keeps a short tail of its closing silence.
+        self.assertEqual(self.finished, [(speech(1.0) + silence(0.2), {"transcript": "utterance 1"})])
         # The early recording held all of the speech.
         self.assertEqual(self.transcribed, [speech(1.0) + silence(0.1)])
         self.assertEqual(self.worker._early_transcripts, {})
@@ -121,14 +123,29 @@ class EarlyTranscriptionTests(IsolatedAsyncioTestCase):
         self.buffer.extend(silence(0.6))
         self.clock.now += 0.4
         await self.until(lambda: self.finished)
-        self.assertEqual((self.transcribed, self.finished), ([], [(speech(1.0), None)]))
+        self.assertEqual((self.transcribed, self.finished), ([], [(speech(1.0) + silence(0.2), None)]))
 
     async def test_noise_too_short_to_be_speech_is_not_transcribed(self):
-        await self.say(0.2)
+        await self.say(0.05)
         await self.wait(0.4)
         self.buffer.extend(silence(0.6))
         await self.wait(0.4)
         self.assertEqual((self.transcribed, self.finished), ([], []))
+
+    async def test_a_one_syllable_reply_is_transcribed(self):
+        await self.say(0.2)
+        self.buffer.extend(silence(0.3))
+        self.clock.now += 0.4
+        await self.until(lambda: self.transcribed)
+        self.buffer.extend(silence(0.3))
+        self.clock.now += 0.4
+        await self.until(lambda: self.finished)
+        self.assertEqual(self.finished, [(speech(0.2) + silence(0.2), {"transcript": "utterance 1"})])
+
+    async def test_silence_is_checked_often_enough_to_time_it(self):
+        # The wait for the end of an utterance runs long by up to one check interval.
+        self.assertLessEqual(POLL_INTERVAL, 0.05)
+        self.assertLess(mod.EARLY_TRANSCRIPT_SILENCE_SECONDS, self.worker._silence_threshold_seconds)
 
 
 class EarlyTranscriptChoiceTests(IsolatedAsyncioTestCase):

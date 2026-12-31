@@ -361,6 +361,89 @@ def wire_effort(effort: str, supported=None) -> str:
     return min((level for level in levels if order(level) >= order(effort)), key=order, default="")
 
 
+def _message_text(item) -> str:
+    """Text of one chat message or Responses input item."""
+    content = item.get("content") if isinstance(item, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(part["text"] for part in content
+                         if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return ""
+
+
+def _last_user_index(items) -> Optional[int]:
+    for index in range(len(items) - 1, -1, -1):
+        item = items[index]
+        if isinstance(item, dict) and item.get("role") == "user" and item.get("type") in (None, "message"):
+            return index
+    return None
+
+
+def last_user_text(request) -> str:
+    """Text of the newest user message in a model request, or ``""``."""
+    for key in ("input", "messages"):
+        items = request.get(key) if isinstance(request, dict) else None
+        if isinstance(items, list):
+            index = _last_user_index(items)
+            if index is not None:
+                return _message_text(items[index])
+    return ""
+
+
+def live_context_request(request, context: str) -> Optional[dict]:
+    """Send a turn's live context with the request, outside the system prompt.
+
+    Hermes keeps the agent of a conversation for as long as its system prompt
+    stays the same and builds a new one when it changes. The meeting context
+    changes on every turn, so it is placed just before the newest user message
+    of a Responses request: there it reads as the instructions for that
+    message, and the request up to it repeats the previous turn's. A request in
+    another format gets the context at the end of its system prompt, where
+    Hermes itself would have put it. Returns the replacement request, or
+    ``None`` to send it unchanged.
+    """
+    context = str(context or "").strip()
+    if not context or not isinstance(request, dict):
+        return None
+    items = request.get("input")
+    index = _last_user_index(items) if isinstance(items, list) else None
+    if index is not None:
+        if any(isinstance(item, dict) and item.get("role") == "developer" and _message_text(item) == context
+               for item in items):
+            return None
+        note = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": context}]}
+        return {**request, "input": [*items[:index], note, *items[index:]]}
+    for key in ("instructions", "system"):
+        prompt = request.get(key)
+        if isinstance(prompt, str):
+            return None if context in prompt else {**request, key: f"{prompt}\n\n{context}".strip()}
+        if isinstance(prompt, list):
+            if any(isinstance(block, dict) and block.get("text") == context for block in prompt):
+                return None
+            return {**request, key: [*prompt, {"type": "text", "text": context}]}
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for position, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") not in ("system", "developer"):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            if context in content:
+                return None
+            content = f"{content}\n\n{context}".strip()
+        elif isinstance(content, list):
+            if any(isinstance(part, dict) and part.get("text") == context for part in content):
+                return None
+            content = [*content, {"type": "text", "text": context}]
+        else:
+            continue
+        return {**request, "messages": [*messages[:position], {**message, "content": content},
+                                        *messages[position + 1:]]}
+    return {**request, "messages": [{"role": "system", "content": context}, *messages]}
+
+
 def first_response_request(
     request: dict, *, api_call_count: int, effort: str, user_text: str = "", supported=None,
 ) -> Optional[dict]:
