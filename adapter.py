@@ -526,6 +526,53 @@ def check_livekit_requirements() -> bool:
     return LIVEKIT_AVAILABLE and LIVEKIT_API_AVAILABLE
 
 
+_NAME_ENDING = "(?:ie|ey|ee|y|i)"
+
+
+def _sounds_like(word: str) -> str:
+    """Regex source for a wake word and the other spellings of the same sound.
+
+    A recognizer writes a name as it hears it: "Sarah" also arrives as "Sara",
+    "MiRA" as "Mirra", "Sophie" as "Sofie", "Erika" as "Erica", "Katie" as
+    "Katy". The spellings accepted differ only in a silent "h" after the first
+    letter, a doubled letter, "ph" for "f", a hard "c" for "k", and the "ee"
+    sound that ends a name of four letters or more. Vowels are never swapped:
+    "Luke" must not answer to "like".
+    """
+    letters = word.lower()
+    if len(letters) < 3 or not (letters.isascii() and letters.isalpha()):
+        return re.escape(word)
+    letters = letters.replace("ph", "f")
+    letters = letters[0] + letters[1:].replace("h", "")
+    ending = ""
+    if len(letters) >= 4:
+        for spelling in ("ie", "ey", "ee", "y", "i"):
+            if letters.endswith(spelling) and len(letters) - len(spelling) >= 2:
+                letters, ending = letters[:-len(spelling)], _NAME_ENDING + "h*"
+                break
+    units: list[str] = []
+    for index, letter in enumerate(letters):
+        if letter == "f":
+            unit = "(?:f|ph)"
+        elif letter == "k" or (letter == "c" and letters[index + 1:index + 2] not in ("e", "i", "y")):
+            unit = "(?:c|k)"
+        else:
+            unit = letter
+        if not units or units[-1] != unit:
+            units.append(unit)
+    return "".join(f"{unit}+h*" for unit in units) + ending
+
+
+def _keyterm_regex(keyterm: str) -> "re.Pattern[str]":
+    """An utterance that opens with the wake term, after an optional greeting."""
+    return re.compile(
+        r"^\s*(?:(?:hey|hi|okay|ok)[\s,]+)?"
+        + r"\s+".join(_sounds_like(part) for part in keyterm.split())
+        + r"(?!\w)",
+        re.IGNORECASE,
+    )
+
+
 def _compute_rms(pcm_data: bytes) -> float:
     """Compute RMS energy of 16-bit PCM samples."""
     if len(pcm_data) < 2:
@@ -1066,18 +1113,7 @@ class LiveKitAdapter(BasePlatformAdapter):
         # keyterm like "Agent" otherwise matches incidental mentions
         # mid-sentence -- "my travel agent said..." -- and silently
         # auto-invokes on unrelated conversation.
-        self._keyterm_patterns = tuple(
-            (
-                keyterm,
-                re.compile(
-                    r"^\s*(?:(?:hey|hi|okay|ok)[\s,]+)?"
-                    + r"\s+".join(re.escape(part) for part in keyterm.split())
-                    + r"(?!\w)",
-                    re.IGNORECASE,
-                ),
-            )
-            for keyterm in self._keyterms
-        )
+        self._keyterm_patterns = tuple((keyterm, _keyterm_regex(keyterm)) for keyterm in self._keyterms)
         # Room-bound per-user profile: when the current room was created by
         # bringing a specific user's agent (room metadata carries that row's
         # agent_id), the single gateway shows *that* profile's display name and
@@ -1339,15 +1375,7 @@ class LiveKitAdapter(BasePlatformAdapter):
         boundary discipline as the global terms, or "my travel agent said..."
         would fire a personal term named "agent" mid-sentence.
         """
-        return (
-            keyterm,
-            re.compile(
-                r"^\s*(?:(?:hey|hi|okay|ok)[\s,]+)?"
-                + r"\s+".join(re.escape(part) for part in keyterm.split())
-                + r"(?!\w)",
-                re.IGNORECASE,
-            ),
-        )
+        return keyterm, _keyterm_regex(keyterm)
 
     def _effective_keyterm_patterns(
         self,

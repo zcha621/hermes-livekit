@@ -211,6 +211,33 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(keyterm, "MiRA")
         self.assertEqual(cleaned, "find walks near Rotorua")
 
+    def test_a_wake_name_is_recognized_in_its_other_spellings(self):
+        # A recognizer writes the name as it hears it.
+        for name, heard in (("Sarah", "Sara"), ("Sara", "Sarah"), ("MiRA", "Mirra"), ("John", "Jon"),
+                            ("Sophie", "Sofie"), ("Sofia", "Sophia"), ("Erika", "Erica"), ("Marc", "Mark"),
+                            ("Katie", "Katy"), ("Zoey", "Zoee"), ("Anna", "Ana"), ("Hannah", "Hanna"), ("Phil", "Fil"),
+                            ("travel guide", "Travel Guide")):
+            personal = self.adapter._keyterm_pattern(name)
+            keyterm, cleaned = self.adapter._match_keyterm(
+                f"Hey {heard}, where should we eat?", base_patterns=(personal,))
+            self.assertEqual((keyterm, cleaned), (name, "where should we eat"), heard)
+            keyterm, cleaned = self.adapter._match_keyterm(f"{heard}?", base_patterns=(personal,))
+            self.assertEqual((keyterm, cleaned), (name, ""), heard)
+
+    def test_a_wake_name_does_not_answer_to_other_words(self):
+        for name, heard in (("Sarah", "Sorry"), ("Sarah", "Zara"), ("Sarah", "Saras"), ("Sarah", "Sir"),
+                            ("Sarah", "Sahara"), ("Luke", "Like"), ("Mike", "Make"), ("MiRA", "Mirror"),
+                            ("MiRA", "Mia"), ("MiRA", "Meera"), ("Nina", "Nine"), ("Lee", "Lie"), ("Amy", "Am"),
+                            ("Alice", "Alike"), ("Hermes", "Ermes"), ("John", "Joan"), ("Al", "All"),
+                            ("R2", "R22"), ("Zoë", "Zoe")):
+            personal = self.adapter._keyterm_pattern(name)
+            keyterm, _ = self.adapter._match_keyterm(f"{heard}, where should we eat?", base_patterns=(personal,))
+            self.assertEqual(keyterm, "", (name, heard))
+        # The name is still only a wake word at the start of what was said.
+        keyterm, _ = self.adapter._match_keyterm(
+            "My friend Sara said so", base_patterns=(self.adapter._keyterm_pattern("Sarah"),))
+        self.assertEqual(keyterm, "")
+
     def test_personal_keyterm_is_additive_after_global_terms(self):
         # A speaker's own wake term (from their personal profile) extends the
         # global gate; a global match still wins, a personal term is additive.

@@ -240,7 +240,11 @@ MiRA transcribes every completed room utterance but normally creates a Hermes
 response turn only when that utterance contains a configured invocation keyterm.
 The defaults are `Hermes` and `MiRA`. A phrase such as “MiRA, find an accessible
 Rotorua walk” is logged with its speaker, then the invocation phrase is stripped
-before the request reaches the LLM. Mobile endpointing can finalize a standalone
+before the request reaches the LLM. A recognizer writes a name as it hears it,
+so a keyterm also matches the other spellings of the same sound: a silent "h"
+after the first letter ("Sarah", "Sara"), a doubled letter ("MiRA", "Mirra"),
+"ph" for "f", a hard "c" for "k", and the "ee" ending of a longer name ("Katie",
+"Katy"). Vowels are never exchanged. Mobile endpointing can finalize a standalone
 wake phrase before the question; in that one case, only the same participant's
 next utterance is accepted for five seconds. There is no room-wide follow-up
 window.
