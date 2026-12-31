@@ -126,6 +126,20 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
             turn.text, turn._livekit_text_only = "Where should I have lunch nearby?", True
             self.assertIsNone(plugin._voice_first_response_middleware(
                 platform="livekit", request=request, api_call_count=1))
+            # The destination search is callable without a describe step, in typed turns too.
+            bridged = {**request, "tools": [
+                {"type": "function", "name": "tool_search", "description": "Tools:\n- search_destination_knowledge: places"},
+                {"type": "function", "name": "tool_describe", "description": "Load schemas."},
+                {"type": "function", "name": "tool_call", "description": "Invoke."}]}
+            typed = plugin._voice_first_response_middleware(platform="livekit", request=bridged, api_call_count=1)
+            self.assertEqual(typed["reason"], "livekit_known_tool_arguments")
+            self.assertEqual(typed["request"]["reasoning"]["effort"], "medium")
+            self.assertIn('search_destination_knowledge {"query":', typed["request"]["tools"][1]["description"])
+            turn._livekit_text_only = False
+            spoken = plugin._voice_first_response_middleware(platform="livekit", request=bridged, api_call_count=1)
+            self.assertEqual(spoken["reason"], "livekit_known_tool_arguments+livekit_voice_first_response_effort")
+            self.assertEqual(spoken["request"]["reasoning"]["effort"], "low")
+            self.assertIn("without describing them", spoken["request"]["tools"][1]["description"])
         finally:
             plugin.active_turn.reset(active)
             plugin.active_room.reset(room)

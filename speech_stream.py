@@ -220,6 +220,60 @@ def turn_tool_names(request) -> Optional[list[str]]:
     return names
 
 
+BRIDGE_TOOL_SEARCH = "tool_search"
+BRIDGE_TOOL_DESCRIBE = "tool_describe"
+BRIDGE_DESCRIBE_FIRST = f"go straight to `{BRIDGE_TOOL_DESCRIBE}` when you see the exact name"
+
+
+def _tool_text(tool) -> tuple[str, str]:
+    """Name and description of a tool definition in either request shape."""
+    if not isinstance(tool, dict):
+        return "", ""
+    function = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+    return str(function.get("name") or ""), str(function.get("description") or "")
+
+
+def _described(tool, description: str) -> dict:
+    if isinstance(tool.get("function"), dict):
+        return {**tool, "function": {**tool["function"], "description": description}}
+    return {**tool, "description": description}
+
+
+def known_arguments_request(request, known: dict) -> Optional[dict]:
+    """Let the model call deferred tools whose arguments it is told, without describing them.
+
+    Hermes hides plugin tools behind tool_search, tool_describe and tool_call and sends
+    the model to tool_describe for every listed name: one more model round trip before
+    the tool runs. ``known`` maps tool names to their arguments in a short form; those
+    the bridge lists are added to the tool_describe description as callable directly.
+    Returns the replacement request, or ``None`` to send it unchanged.
+    """
+    tools = request.get("tools") if isinstance(request, dict) else None
+    if not isinstance(tools, list) or not known:
+        return None
+    index = {}
+    for position, tool in enumerate(tools):
+        index.setdefault(_tool_text(tool)[0], position)
+    if not all(name in index for name in (BRIDGE_TOOL_SEARCH, BRIDGE_TOOL_DESCRIBE, BRIDGE_TOOL_CALL)):
+        return None
+    listing = _tool_text(tools[index[BRIDGE_TOOL_SEARCH]])[1]
+    listed = [name for name in known if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", listing)]
+    if not listed:
+        return None
+    note = (f" The arguments of these tools are known, so invoke them through `{BRIDGE_TOOL_CALL}` "
+            "without describing them: " + "; ".join(f"{name} {known[name]}" for name in listed) + ".")
+    describe = _tool_text(tools[index[BRIDGE_TOOL_DESCRIBE]])[1]
+    if note in describe:
+        return None
+    updated = list(tools)
+    updated[index[BRIDGE_TOOL_DESCRIBE]] = _described(tools[index[BRIDGE_TOOL_DESCRIBE]], describe + note)
+    updated[index[BRIDGE_TOOL_SEARCH]] = _described(tools[index[BRIDGE_TOOL_SEARCH]], listing.replace(
+        BRIDGE_DESCRIBE_FIRST,
+        f"go straight to `{BRIDGE_TOOL_CALL}` when `{BRIDGE_TOOL_DESCRIBE}` gives its arguments, "
+        f"and to `{BRIDGE_TOOL_DESCRIBE}` for any other exact name"))
+    return {**request, "tools": updated}
+
+
 def first_response_request(
     request: dict, *, api_call_count: int, effort: str, user_text: str = "",
 ) -> Optional[dict]:

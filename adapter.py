@@ -157,6 +157,11 @@ DEFAULT_STANDALONE_WAKE_FOLLOWUP_SECONDS = 5.0
 DEFAULT_FIRST_RESPONSE_EFFORT = "low"
 STREAM_REPLY_IDLE_SECONDS = 3.0
 STREAM_PASSAGE_MIN_LIMIT = 120
+# Transcription of an open-microphone utterance starts after this much silence,
+# before the silence threshold confirms that the speaker has finished.
+EARLY_TRANSCRIPT_SILENCE_SECONDS = 0.3
+EARLY_TRANSCRIPT_CHECK_SECONDS = 0.05  # window for finding speech the early transcript missed
+EARLY_TRANSCRIPTS_PER_UTTERANCE = 2    # pauses of one utterance that may start recognition
 STREAM_REPLY_PASSAGE_SECONDS = 30.0
 STREAM_REPLY_MAX_SECONDS = 180.0
 POLL_INTERVAL = 0.2               # silence check interval when active
@@ -874,6 +879,10 @@ class LiveKitAdapter(BasePlatformAdapter):
             audio_config.get("silence_threshold_seconds"),
             DEFAULT_SILENCE_THRESHOLD_SECONDS,
         )
+        self._early_transcription = self._config_bool(audio_config.get("early_transcription"), True)
+        # identity -> (time of the last speech heard, the buffer, bytes transcribed, the task,
+        # early transcripts started for this buffer)
+        self._early_transcripts: Dict[str, tuple] = {}
         self._min_speech_duration_seconds = self._positive_float(
             audio_config.get("min_speech_duration_seconds"),
             DEFAULT_MIN_SPEECH_DURATION_SECONDS,
@@ -4433,6 +4442,7 @@ class LiveKitAdapter(BasePlatformAdapter):
 
                     elapsed_silence = time.monotonic() - last_time
                     if elapsed_silence < self._silence_threshold_seconds:
+                        self._start_early_transcript(identity, buf, last_time, elapsed_silence)
                         continue
 
                     # Trim trailing silence from the buffer (keep only up to
@@ -4445,6 +4455,7 @@ class LiveKitAdapter(BasePlatformAdapter):
                         # Too short — discard as noise
                         self._audio_buffers[identity] = bytearray()
                         self._last_audio_time.pop(identity, None)
+                        self._early_transcripts.pop(identity, None)
                         # False alarm — revert the listening-start we sent
                         if identity in self._speaking_participants:
                             self._speaking_participants.discard(identity)
@@ -4469,44 +4480,63 @@ class LiveKitAdapter(BasePlatformAdapter):
                     asyncio.create_task(self._finish_listening_state())
 
                     logger.info("[%s] Utterance from %s: %.1fs audio", self.name, identity, duration)
-                    asyncio.create_task(self._process_voice_input(identity, pcm_data))
+                    asyncio.create_task(self._process_voice_input(
+                        identity, pcm_data, early=self._take_early_transcript(identity, buf, last_time, speech_end)))
         except asyncio.CancelledError:
             return
 
-    async def _process_voice_input(
-        self,
-        identity: str,
-        pcm_data: bytes,
-        *,
-        force_invoke: bool = False,
-        invocation_keyterm: str = "",
-        share_generation: Optional[int] = None,
-        request_id: str = "",
-    ):
-        """Transcribe audio and feed into the agent loop."""
-        voice_started = time.monotonic()
-        receipt_room = self._room
-        receipt_participant = getattr(receipt_room, "remote_participants", {}).get(identity)
-        async def receipt(reason, transcript=""):
-            # A reused display identity after reconnect must not receive an old recording.
-            if (not request_id or receipt_participant is None or self._room is not receipt_room
-                    or receipt_room.remote_participants.get(identity) is not receipt_participant):
-                return
-            await self._publish_voice_input_receipt(identity, request_id, reason, transcript)
-        if share_generation is None:
-            share_generation = self._privacy.generation
-        try:
-            # Write PCM to WAV temp file
-            wav_data = _pcm_to_wav(pcm_data, SAMPLE_RATE, NUM_CHANNELS)
-            tmp_dir = os.path.join(tempfile.gettempdir(), "hermes_livekit")
-            os.makedirs(tmp_dir, exist_ok=True)
-            wav_path = os.path.join(tmp_dir, f"utterance_{uuid.uuid4().hex[:8]}.wav")
-            with open(wav_path, "wb") as f:
-                f.write(wav_data)
+    def _start_early_transcript(self, identity, buf, last_time, elapsed_silence):
+        """Transcribe an utterance while its closing silence is still being confirmed.
 
-            # Transcribe using hermes STT pipeline. transcribe_audio resolves
-            # the model from stt config internally when called with no model
-            # arg — same pattern other gateway adapters use.
+        Recognition takes about as long as the silence threshold, so starting it
+        early removes most of that wait. More speech makes the transcript stale:
+        it is then left to finish, because recognition calls must not overlap,
+        and the utterance is transcribed again when it really ends. Recognition
+        uses every processor core, so a room with constant noise must not keep
+        it running: only a few pauses of one utterance start it, and never
+        while another recognition is in progress.
+        """
+        if not self._early_transcription or elapsed_silence < EARLY_TRANSCRIPT_SILENCE_SECONDS:
+            return
+        current = self._early_transcripts.get(identity)
+        started = current[4] if current is not None and current[1] is buf else 0
+        if started and current[0] == last_time:
+            return
+        if started >= EARLY_TRANSCRIPTS_PER_UTTERANCE or self._stt_lock.locked():
+            return
+        # Noise too short to count as speech is discarded when the silence completes.
+        if len(buf) / (SAMPLE_RATE * NUM_CHANNELS * 2) - elapsed_silence < self._min_speech_duration_seconds:
+            return
+        # The whole recording goes to recognition: its closing silence is harmless,
+        # and cutting by elapsed time would lose words when audio arrives late.
+        task = asyncio.create_task(self._transcribe_pcm(bytes(buf)))
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        self._early_transcripts[identity] = (last_time, buf, len(buf), task, started + 1)
+
+    def _take_early_transcript(self, identity, buf, last_time, speech_end):
+        """The early transcript of the utterance ending at ``speech_end``, if it heard all of it."""
+        heard_at, heard_buf, heard_bytes, task, _ = self._early_transcripts.pop(
+            identity, (None, None, 0, None, 0))
+        if task is None or heard_at != last_time or heard_buf is not buf:
+            return None
+        # Speech too short for the silence check to notice may follow what was transcribed.
+        window = int(EARLY_TRANSCRIPT_CHECK_SECONDS * SAMPLE_RATE) * NUM_CHANNELS * 2
+        for start in range(heard_bytes, speech_end, window):
+            if _compute_rms(bytes(buf[start:min(start + window, speech_end)])) > self._rms_silence_floor:
+                return None
+        return task
+
+    async def _transcribe_pcm(self, pcm_data: bytes):
+        """Run one utterance through the Hermes STT pipeline and return its result."""
+        wav_data = _pcm_to_wav(pcm_data, SAMPLE_RATE, NUM_CHANNELS)
+        tmp_dir = os.path.join(tempfile.gettempdir(), "hermes_livekit")
+        os.makedirs(tmp_dir, exist_ok=True)
+        wav_path = os.path.join(tmp_dir, f"utterance_{uuid.uuid4().hex[:8]}.wav")
+        with open(wav_path, "wb") as f:
+            f.write(wav_data)
+        try:
+            # transcribe_audio resolves the model from stt config internally when
+            # called with no model arg — same pattern other gateway adapters use.
             try:
                 from speech.transcription.transcriber import transcribe_audio
             except ModuleNotFoundError as error:
@@ -4521,12 +4551,48 @@ class LiveKitAdapter(BasePlatformAdapter):
                 result = await asyncio.to_thread(transcribe_audio, wav_path)
             logger.info("[%s] Voice STT queue=%.0f ms decode=%.0f ms", self.name,
                         (transcribing - queued) * 1000, (time.monotonic() - transcribing) * 1000)
-
-            # Clean up temp file
+            return result
+        finally:
             try:
                 os.unlink(wav_path)
             except OSError:
                 pass
+
+    async def _process_voice_input(
+        self,
+        identity: str,
+        pcm_data: bytes,
+        *,
+        force_invoke: bool = False,
+        invocation_keyterm: str = "",
+        share_generation: Optional[int] = None,
+        request_id: str = "",
+        early: Optional[asyncio.Task] = None,
+    ):
+        """Transcribe audio and feed into the agent loop."""
+        voice_started = time.monotonic()
+        receipt_room = self._room
+        receipt_participant = getattr(receipt_room, "remote_participants", {}).get(identity)
+        async def receipt(reason, transcript=""):
+            # A reused display identity after reconnect must not receive an old recording.
+            if (not request_id or receipt_participant is None or self._room is not receipt_room
+                    or receipt_room.remote_participants.get(identity) is not receipt_participant):
+                return
+            await self._publish_voice_input_receipt(identity, request_id, reason, transcript)
+        if share_generation is None:
+            share_generation = self._privacy.generation
+        try:
+            result = None
+            if early is not None:
+                ready = early.done()
+                try:
+                    result = await early
+                    logger.info("[%s] Voice STT started before the end of the utterance was confirmed (%s)",
+                                self.name, "ready" if ready else "still running")
+                except Exception as error:
+                    logger.debug("[%s] Early transcript unavailable: %s", self.name, error)
+            if result is None:
+                result = await self._transcribe_pcm(pcm_data)
 
             transcript = (result.get("transcript") or result.get("text") or "").strip() if isinstance(result, dict) else ""
             if not transcript:

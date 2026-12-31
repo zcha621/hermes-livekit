@@ -93,6 +93,23 @@ through", "take your time", "step by step", "a detailed plan"). The effort is
 never raised. The log line `Streamed reply: first passage` marks the start of
 streamed synthesis.
 
+Hermes hides plugin tools behind its tool bridge and sends the model to
+`tool_describe` before each of them, which costs a model round trip. The
+same middleware adds the arguments of `search_destination_knowledge` to the
+bridge's `tool_describe` description on every LiveKit turn, so the model can
+invoke it through `tool_call` at once (`KNOWN_TOOL_ARGUMENTS` in
+`__init__.py`). A request without the bridge is sent unchanged.
+
+An open-microphone utterance ends after `audio.silence_threshold_seconds` of
+silence. Transcription starts 0.3 seconds into that silence and its result is
+used when the silence completes, so recognition time overlaps the wait. More
+speech makes the early transcript stale, and the utterance is transcribed
+again when it ends. At most two pauses of one utterance start recognition,
+and never while another recognition is running, so that a noisy room does
+not keep the recognizer busy. Push-to-talk requests end on release and are not affected. To
+turn this off, set `platforms.livekit.extra.audio.early_transcription` to
+`false`.
+
 The platform hint and the per-turn voice guidance ask the model to say one
 short sentence about what it is checking in the same step as its first tool
 call, to make its lookups together in one step, to call

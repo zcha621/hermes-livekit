@@ -27,7 +27,7 @@ try:
         MultiRoomLiveKitAdapter,
         check_livekit_requirements,
     )
-    from .speech_stream import first_response_request
+    from .speech_stream import first_response_request, known_arguments_request
 except ImportError:  # Direct-file test and legacy entry-point compatibility.
     from adapter import (  # noqa: E402
         LIVE_ADAPTERS,
@@ -37,7 +37,7 @@ except ImportError:  # Direct-file test and legacy entry-point compatibility.
         MultiRoomLiveKitAdapter,
         check_livekit_requirements,
     )
-    from speech_stream import first_response_request
+    from speech_stream import first_response_request, known_arguments_request
 
 logger = logging.getLogger("gateway.platforms.livekit")
 
@@ -96,28 +96,47 @@ def _qwen_realtime_request_middleware(**kwargs):
     }
 
 
-def _voice_first_response_middleware(**kwargs):
-    """Keep the conversational model calls of a spoken LiveKit turn on a light effort.
+# Tools a meeting turn calls most, with their arguments in short form: the model
+# may invoke them through the tool bridge without first loading their schemas.
+KNOWN_TOOL_ARGUMENTS = {
+    "search_destination_knowledge": '{"query": "what the traveller wants, naming the destination"}',
+}
 
-    The first call is what the traveller waits on: it either answers directly
-    or picks a tool, and calls that follow only lookups are the same kind of
-    work. A turn that uses any other tool, a speaker who asks for careful
-    thought, typed chat and every other platform keep the configured effort.
+
+def _voice_first_response_middleware(**kwargs):
+    """Shorten the model's part of a LiveKit turn.
+
+    Every meeting turn may call the destination search without a describe
+    step. A spoken turn also keeps its conversational model calls on a light
+    effort: the first call is what the traveller waits on, since it either
+    answers directly or picks a tool, and calls that follow only lookups are
+    the same kind of work. A turn that uses any other tool, a speaker who
+    asks for careful thought, typed chat and every other platform keep the
+    configured effort.
     """
     if str(kwargs.get("platform") or "").lower() != "livekit":
         return None
     adapter, turn = active_room.get(), active_turn.get()
-    if adapter is None or turn is None or getattr(turn, "_livekit_text_only", False):
+    if adapter is None or turn is None:
         return None
-    request = first_response_request(
-        kwargs.get("request"),
-        api_call_count=kwargs.get("api_call_count") or 0,
-        effort=adapter.first_response_effort(),
-        user_text=str(getattr(turn, "text", "") or ""),
-    )
-    if request is None:
+    request, reasons = kwargs.get("request"), []
+    described = known_arguments_request(request, KNOWN_TOOL_ARGUMENTS)
+    if described is not None:
+        request = described
+        reasons.append("livekit_known_tool_arguments")
+    if not getattr(turn, "_livekit_text_only", False):
+        lowered = first_response_request(
+            request,
+            api_call_count=kwargs.get("api_call_count") or 0,
+            effort=adapter.first_response_effort(),
+            user_text=str(getattr(turn, "text", "") or ""),
+        )
+        if lowered is not None:
+            request = lowered
+            reasons.append("livekit_voice_first_response_effort")
+    if not reasons:
         return None
-    return {"request": request, "reason": "livekit_voice_first_response_effort"}
+    return {"request": request, "reason": "+".join(reasons)}
 
 
 def _on_stream_delta_hook(**kwargs) -> None:

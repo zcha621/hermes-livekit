@@ -172,3 +172,42 @@ class FirstResponseEffortTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KnownToolArgumentsTests(unittest.TestCase):
+    KNOWN = {"search_destination_knowledge": '{"query": "..."}'}
+    LISTING = ("Search 19 additional tools that are loaded on demand.\n\nEvery tool listed below exists: "
+               "never call it unavailable, and go straight to `tool_describe` when you see the exact name."
+               "\n\n- search_destination_knowledge: places\n- save_itinerary_draft: drafts")
+
+    def tools(self, shape, listing=None):
+        def tool(name, description):
+            if shape == "responses":
+                return {"type": "function", "name": name, "description": description, "parameters": {}}
+            return {"type": "function", "function": {"name": name, "description": description, "parameters": {}}}
+        return [tool("web_search", "Search the web."), tool("tool_search", listing or self.LISTING),
+                tool("tool_describe", "Load the full JSON schemas."), tool("tool_call", "Invoke deferred tools.")]
+
+    def test_listed_tools_can_be_called_without_a_describe_step(self):
+        for shape in ("responses", "chat"):
+            request = {"model": "m", "tools": self.tools(shape)}
+            updated = mod.known_arguments_request(request, self.KNOWN)
+            texts = dict(mod._tool_text(tool) for tool in updated["tools"])
+            self.assertIn('without describing them: search_destination_knowledge {"query": "..."}.',
+                          texts["tool_describe"], shape)
+            self.assertIn("go straight to `tool_call` when `tool_describe` gives its arguments",
+                          texts["tool_search"], shape)
+            self.assertNotIn(mod.BRIDGE_DESCRIBE_FIRST, texts["tool_search"])
+            self.assertEqual(texts["web_search"], "Search the web.")
+            self.assertEqual(mod._tool_text(request["tools"][2])[1], "Load the full JSON schemas.")
+            self.assertEqual(updated["model"], "m")
+            self.assertIsNone(mod.known_arguments_request(updated, self.KNOWN), shape)
+
+    def test_requests_without_the_bridge_or_the_tool_are_left_alone(self):
+        self.assertIsNone(mod.known_arguments_request({"tools": self.tools("responses")[:1]}, self.KNOWN))
+        self.assertIsNone(mod.known_arguments_request(
+            {"tools": self.tools("responses", "Search tools.\n\n- search_destination_knowledge_v2: other")},
+            self.KNOWN))
+        self.assertIsNone(mod.known_arguments_request({"tools": self.tools("responses")}, {}))
+        self.assertIsNone(mod.known_arguments_request({"messages": []}, self.KNOWN))
+        self.assertIsNone(mod.known_arguments_request(None, self.KNOWN))
