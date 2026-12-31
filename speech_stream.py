@@ -297,8 +297,28 @@ def known_arguments_request(request, known: dict) -> Optional[dict]:
     return {**request, "tools": updated}
 
 
+REASONING_INCLUDE = "reasoning.encrypted_content"
+# Levels below this one switch reasoning off or nearly off; a route that has
+# not said it accepts them may reject the request.
+LOWEST_COMMON_EFFORT = "low"
+
+
+def wire_effort(effort: str, supported=None) -> str:
+    """The level to send for ``effort`` on a route that accepts ``supported`` levels.
+
+    An unsupported level becomes the next stronger one the route accepts, and
+    ``""`` when there is none. ``supported=None`` is a route with no declared
+    levels: it gets nothing below ``low``.
+    """
+    order = REASONING_EFFORTS.index
+    if supported is None:
+        return max(effort, LOWEST_COMMON_EFFORT, key=order)
+    levels = [level for level in (str(item).strip().lower() for item in supported) if level in REASONING_EFFORTS]
+    return min((level for level in levels if order(level) >= order(effort)), key=order, default="")
+
+
 def first_response_request(
-    request: dict, *, api_call_count: int, effort: str, user_text: str = "",
+    request: dict, *, api_call_count: int, effort: str, user_text: str = "", supported=None,
 ) -> Optional[dict]:
     """Lower the reasoning effort of the conversational model calls of a voice turn.
 
@@ -306,10 +326,14 @@ def first_response_request(
     it is what the traveller waits on. Calls that follow only lookups are still
     conversation and stay light. Once the turn has used any other tool, and
     whenever the speaker asks for careful thought, the configured effort applies.
+    ``supported`` lists the levels the model's route accepts (see ``wire_effort``).
     Returns the replacement request, or ``None`` to send it unchanged.
     """
     effort = str(effort or "").strip().lower()
     if effort not in REASONING_EFFORTS:
+        return None
+    effort = wire_effort(effort, supported)
+    if not effort:
         return None
     if int(api_call_count or 0) > 1:
         used = turn_tool_names(request)
@@ -326,5 +350,12 @@ def first_response_request(
     if DELIBERATE_REQUEST_RE.search(str(user_text or "")):
         return None
     updated = dict(request)
-    updated["reasoning"] = {**reasoning, "effort": effort}
+    if effort == "none":
+        # Reasoning switched off, in the form Hermes itself sends: no summary, and no
+        # request for reasoning content that will not exist.
+        updated["reasoning"] = {"effort": "none"}
+        if isinstance(request.get("include"), list):
+            updated["include"] = [item for item in request["include"] if item != REASONING_INCLUDE]
+    else:
+        updated["reasoning"] = {**reasoning, "effort": effort}
     return updated

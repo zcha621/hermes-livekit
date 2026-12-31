@@ -84,8 +84,11 @@ every platform of this gateway.
 
 The first model call of a voice turn decides how long the speaker waits, so
 the `llm_request` middleware lowers its reasoning effort to
-`platforms.livekit.extra.reasoning.voice_turn` (default `low`; the value
-must be an effort the model accepts, and an empty value turns this off).
+`platforms.livekit.extra.reasoning.voice_turn` (default `none`: reasoning
+switched off; an empty value turns the lowering off). `none` is sent only to
+an `openai-codex` model that Hermes lists as accepting it. Other models and
+providers get `low`, and a level the model does not accept becomes the next
+stronger one it does.
 Calls that follow only lookups stay at that effort too: `get_*`, `search_*`,
 `inspect_*`, `list_*`, `find_*`, `read_*`, web search and extract, skill
 viewing and the tool-search bridge. Once the turn has called any other tool,

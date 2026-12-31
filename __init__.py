@@ -103,6 +103,17 @@ KNOWN_TOOL_ARGUMENTS = {
 }
 
 
+def _supported_reasoning_efforts(kwargs):
+    """Reasoning levels the turn's model route is known to accept, or ``None``."""
+    if str(kwargs.get("provider") or "").strip().lower() != "openai-codex":
+        return None
+    try:
+        from agent.reasoning_effort import codex_supported_efforts
+        return tuple(codex_supported_efforts(kwargs.get("model")))
+    except Exception:
+        return None
+
+
 def _voice_first_response_middleware(**kwargs):
     """Shorten the model's part of a LiveKit turn.
 
@@ -130,6 +141,7 @@ def _voice_first_response_middleware(**kwargs):
             api_call_count=kwargs.get("api_call_count") or 0,
             effort=adapter.first_response_effort(),
             user_text=str(getattr(turn, "text", "") or ""),
+            supported=_supported_reasoning_efforts(kwargs),
         )
         if lowered is not None:
             request = lowered

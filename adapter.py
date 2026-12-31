@@ -154,7 +154,7 @@ DEFAULT_STANDALONE_WAKE_FOLLOWUP_SECONDS = 5.0
 # Streamed replies: a speaking session ends after this much silence from the
 # model (it resumes with the next sentence), never waits longer than this for
 # one passage, and a turn's sentence worker never outlives this bound.
-DEFAULT_FIRST_RESPONSE_EFFORT = "low"
+DEFAULT_FIRST_RESPONSE_EFFORT = "none"
 STREAM_REPLY_IDLE_SECONDS = 3.0
 # A closed sentence is spoken when the model writes no more text for this long:
 # it has moved on to a tool call, or the reply has ended.

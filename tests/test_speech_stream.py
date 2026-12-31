@@ -167,8 +167,28 @@ class FirstResponseEffortTests(unittest.TestCase):
         self.assertIsNone(mod.first_response_request(self.request(), api_call_count=1, effort="turbo"))
         self.assertIsNone(mod.first_response_request({"messages": []}, api_call_count=1, effort="low"))
         self.assertIsNone(mod.first_response_request(self.request("disabled"), api_call_count=1, effort="low"))
-        self.assertEqual(mod.first_response_request(self.request("xhigh"), api_call_count=0, effort="none")
-                         ["reasoning"]["effort"], "none")
+        self.assertEqual(mod.first_response_request(self.request("xhigh"), api_call_count=0, effort="low")
+                         ["reasoning"], {"effort": "low", "summary": "auto"})
+
+    def test_reasoning_is_switched_off_only_where_the_route_accepts_it(self):
+        codex = ("none", "low", "medium", "high", "xhigh", "max")
+        request = {**self.request(), "include": ["reasoning.encrypted_content", "web_search_call.results"]}
+        off = mod.first_response_request(request, api_call_count=1, effort="none", supported=codex)
+        self.assertEqual(off["reasoning"], {"effort": "none"})
+        self.assertEqual(off["include"], ["web_search_call.results"])
+        self.assertEqual(request["include"], ["reasoning.encrypted_content", "web_search_call.results"])
+        # A model without that level, and a route that declares none, get the next level up.
+        for supported in (("low", "medium", "high", "xhigh", "max"), None):
+            lowered = mod.first_response_request(request, api_call_count=1, effort="none", supported=supported)
+            self.assertEqual(lowered["reasoning"], {"effort": "low", "summary": "auto"}, supported)
+            self.assertEqual(lowered["include"], request["include"])
+        self.assertIsNone(mod.first_response_request(
+            self.request("low"), api_call_count=1, effort="none", supported=("low", "medium")))
+        self.assertIsNone(mod.first_response_request(self.request(), api_call_count=1, effort="none", supported=()))
+        self.assertEqual(mod.wire_effort("minimal", ("none", "low", "high")), "low")
+        self.assertEqual(mod.wire_effort("medium", ("none", "low", "high")), "high")
+        self.assertEqual(mod.wire_effort("max", ("none", "low", "high")), "")
+        self.assertEqual(mod.wire_effort("high", None), "high")
 
     def test_a_request_for_careful_thought_keeps_the_configured_effort(self):
         for text in ("Think it through carefully before you answer.", "take your time on this one",

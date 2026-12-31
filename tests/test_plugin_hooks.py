@@ -126,6 +126,17 @@ class PluginHookTests(unittest.IsolatedAsyncioTestCase):
             turn.text, turn._livekit_text_only = "Where should I have lunch nearby?", True
             self.assertIsNone(plugin._voice_first_response_middleware(
                 platform="livekit", request=request, api_call_count=1))
+            # Reasoning is switched off where the model's route is known to accept that.
+            turn._livekit_text_only = False
+            adapter.first_response_effort = lambda: "none"
+            def sent(**route):
+                return plugin._voice_first_response_middleware(
+                    platform="livekit", request=request, api_call_count=1, **route)["request"]["reasoning"]
+            self.assertEqual(sent(provider="openai-codex", model="gpt-6-sol"), {"effort": "none"})
+            self.assertEqual(sent(provider="openai-codex", model="gpt-6.1-sol"), {"effort": "low", "summary": "auto"})
+            self.assertEqual(sent(provider="openrouter", model="gpt-6-sol"), {"effort": "low", "summary": "auto"})
+            adapter.first_response_effort = lambda: "low"
+            turn._livekit_text_only = True
             # The destination search is callable without a describe step, in typed turns too.
             bridged = {**request, "tools": [
                 {"type": "function", "name": "tool_search", "description": "Tools:\n- search_destination_knowledge: places"},
