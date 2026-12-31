@@ -203,6 +203,20 @@ class KnownToolArgumentsTests(unittest.TestCase):
             self.assertEqual(updated["model"], "m")
             self.assertIsNone(mod.known_arguments_request(updated, self.KNOWN), shape)
 
+    def test_bridge_tools_sent_under_a_wire_alias_are_recognized(self):
+        # The ChatGPT Codex backend reserves tool_search: Hermes sends it as hermes_tool_search.
+        tools = self.tools("responses")
+        tools[1] = {**tools[1], "name": "hermes_tool_search"}
+        updated = mod.known_arguments_request({"tools": tools}, self.KNOWN)
+        self.assertEqual(updated["tools"][1]["name"], "hermes_tool_search")
+        self.assertIn("go straight to `tool_call`", updated["tools"][1]["description"])
+        self.assertIn("without describing them: search_destination_knowledge", updated["tools"][2]["description"])
+        self.assertTrue(mod.is_lookup_tool("hermes_tool_search"))
+        self.assertTrue(mod.is_lookup_tool("hermes_web_search"))
+        self.assertFalse(mod.is_lookup_tool("hermes_save_itinerary_draft"))
+        self.assertEqual(mod._called_names("hermes_tool_call", '{"calls": [{"name": "save_itinerary_draft"}]}'),
+                         ["save_itinerary_draft"])
+
     def test_requests_without_the_bridge_or_the_tool_are_left_alone(self):
         self.assertIsNone(mod.known_arguments_request({"tools": self.tools("responses")[:1]}, self.KNOWN))
         self.assertIsNone(mod.known_arguments_request(

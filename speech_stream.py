@@ -175,16 +175,23 @@ LOOKUP_TOOLS = frozenset({
 })
 LOOKUP_TOOL_PREFIXES = ("get_", "search_", "inspect_", "list_", "find_", "read_")
 BRIDGE_TOOL_CALL = "tool_call"
+# Responses endpoints reserve some tool names; Hermes sends those tools as hermes_<name>.
+WIRE_ALIAS_PREFIX = "hermes_"
+
+
+def _tool_name(name) -> str:
+    """A tool's own name, whether or not the request carries it under a wire alias."""
+    return str(name or "").removeprefix(WIRE_ALIAS_PREFIX)
 
 
 def is_lookup_tool(name) -> bool:
-    name = str(name or "")
+    name = _tool_name(name)
     return name in LOOKUP_TOOLS or name.startswith(LOOKUP_TOOL_PREFIXES)
 
 
 def _called_names(name, arguments) -> list[str]:
     """Tool names behind one call; Hermes's ``tool_call`` bridge carries the real ones."""
-    if str(name or "") != BRIDGE_TOOL_CALL:
+    if _tool_name(name) != BRIDGE_TOOL_CALL:
         return [str(name or "")]
     try:
         payload = json.loads(arguments) if isinstance(arguments, str) else arguments
@@ -253,7 +260,7 @@ def known_arguments_request(request, known: dict) -> Optional[dict]:
         return None
     index = {}
     for position, tool in enumerate(tools):
-        index.setdefault(_tool_text(tool)[0], position)
+        index.setdefault(_tool_name(_tool_text(tool)[0]), position)
     if not all(name in index for name in (BRIDGE_TOOL_SEARCH, BRIDGE_TOOL_DESCRIBE, BRIDGE_TOOL_CALL)):
         return None
     listing = _tool_text(tools[index[BRIDGE_TOOL_SEARCH]])[1]
