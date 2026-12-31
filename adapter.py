@@ -160,7 +160,7 @@ DEFAULT_FIRST_RESPONSE_EFFORT = "none"
 STREAM_REPLY_IDLE_SECONDS = 3.0
 # A closed sentence is spoken when the model writes no more text for this long:
 # it has moved on to a tool call, or the reply has ended.
-STREAM_REPLY_SETTLE_SECONDS = 0.35
+STREAM_REPLY_SETTLE_SECONDS = 0.2
 STREAM_PASSAGE_MIN_LIMIT = 120
 # A synthesizer that needs at least this long for a sentence of ordinary length is
 # slow: replies then open with a shorter phrase when the sentence has no pause.

@@ -64,7 +64,7 @@ starts sooner; later passages take the sentences that completed while the
 synthesizer was busy, up to about twice the length of the passage before
 (at least 120 characters), so that synthesis finishes while that passage
 plays. A closed sentence is also spoken when the model writes no more text
-for 0.35 seconds: a sentence said before a tool call is heard while the model
+for 0.2 seconds: a sentence said before a tool call is heard while the model
 is still writing the call, and a one-sentence reply does not wait for the end
 of the turn. Each passage is logged as agent speech when it starts.
 
