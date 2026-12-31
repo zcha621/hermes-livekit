@@ -263,7 +263,7 @@ class AdapterContextTests(unittest.IsolatedAsyncioTestCase):
         # Beside the request, "silently" must not cancel the spoken lead-in before a lookup.
         context = first._livekit_live_context
         self.assertLess(context.index("Use tools silently"), context.index("The one exception, only when a spoken request needs a lookup"))
-        self.assertIn("say your likely answer in one short sentence if you have one", context)
+        self.assertIn("say one short sentence with your likely answer, if you have one", context)
         self.assertIn("Zhuang said hello", first._livekit_live_context)
         self.assertIn("Zhuang asked where next", second._livekit_live_context)
         self.assertNotIn("PERSONAL IDENTITY OVERRIDE", second._livekit_live_context)

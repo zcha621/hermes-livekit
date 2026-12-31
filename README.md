@@ -69,12 +69,17 @@ is still writing the call, and a one-sentence reply does not wait for the end
 of the turn. Each passage is logged as agent speech when it starts.
 
 The platform prompt uses this for requests that need a lookup: before its
-tool calls the model says its likely answer in one short sentence when it
-already has one ("I'd pick the Art Gallery; let me check today's hours"),
-or else what it is checking, and after the lookup it confirms or corrects
-that without repeating it. The traveller then hears something useful about
-four seconds after the question instead of waiting 7 to 19 seconds for the
-lookups to finish.
+tool calls the model says one short sentence with its likely answer, when
+it already has one, and what it is confirming, or else what it is checking.
+After the lookup it starts with what it found instead of repeating the
+pick. The traveller then hears something useful about four seconds after
+the question instead of waiting for the lookups to finish. The prompt also
+keeps a spoken request to one quick round of lookups (destination knowledge
+and a web search): reading web pages took 6 to 39 seconds in January 2027
+and running code restores the configured reasoning effort. The model opens
+pages or runs code for a spoken request only when the speaker asks it to
+check carefully, research or plan; otherwise it says what it could not
+confirm and offers to look further.
 
 The final response stays authoritative. When Hermes delivers it, the adapter
 compares it with the sentences already committed to speech and speaks only
