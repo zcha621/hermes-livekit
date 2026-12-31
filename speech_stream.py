@@ -15,8 +15,12 @@ import re
 from typing import Optional
 
 # The first passage decides how soon the traveller hears anything, so it may
-# end at a clause; later passages always end at a sentence.
-FIRST_CLAUSE_MIN_CHARS = 28
+# end at a clause; later passages always end at a sentence. A slow synthesizer
+# needs half a second plus the length of the passage, so a short opening clause
+# ("Pack reef-safe sunscreen;") is worth speaking on its own.
+FIRST_CLAUSE_MIN_CHARS = 16
+# A cut without punctuation, before a phrase, needs more said before it.
+FIRST_PHRASE_MIN_CHARS = 28
 # An opening phrase is cut off only from a sentence that runs on at least this far.
 FIRST_PHRASE_TAIL_CHARS = 24
 SENTENCE_MIN_CHARS = 12
@@ -137,7 +141,7 @@ class SentenceStream:
                     break
         if self._first and self._phrase:
             for match in _PHRASE_START_RE.finditer(text):
-                if len(text[:match.start()].strip()) < FIRST_CLAUSE_MIN_CHARS:
+                if len(text[:match.start()].strip()) < FIRST_PHRASE_MIN_CHARS:
                     continue
                 # Both halves must be worth saying: the sentence continues a good way
                 # past the cut before its next pause.
@@ -163,7 +167,7 @@ def split_long_passage(text: str, limit: int) -> tuple[str, str]:
         for match in pattern.finditer(text):
             if match.start(1) > limit:
                 break
-            if (len(text[:match.start(1)].strip()) >= FIRST_CLAUSE_MIN_CHARS
+            if (len(text[:match.start(1)].strip()) >= FIRST_PHRASE_MIN_CHARS
                     and len(text) - match.end() >= FIRST_PHRASE_TAIL_CHARS):
                 cut = match
         if cut is not None:

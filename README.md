@@ -85,7 +85,9 @@ decides when the agent starts to speak. While the measured synthesis time is
 slow (a second or more for an 80-character sentence), a reply whose opening
 sentence runs on without a comma or dash starts with its first phrase: the
 cut falls before a word such as "from", "through", "with" or "which", after
-at least 28 characters and with at least 24 more before the next pause. A
+at least 28 characters and with at least 24 more before the next pause. An
+opening clause that ends at a comma, semicolon, colon or dash is spoken on
+its own from 16 characters. A
 later passage is then no longer than synthesis can finish while the passage
 before it plays (at least 60 characters); a longer sentence is cut at its
 last comma, dash or phrase within that length. A fast synthesizer keeps

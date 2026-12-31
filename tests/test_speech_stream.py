@@ -337,8 +337,21 @@ class CompleteSentenceTests(unittest.TestCase):
         self.assertEqual(stream.flush(), "")
         self.assertEqual(self.pending('She said "go now!" ').take_complete(), 'She said "go now!"')
 
+    def test_a_short_opening_clause_is_spoken_on_its_own(self):
+        stream = mod.SentenceStream()
+        self.assertEqual(stream.feed("Pack reef-safe sunscreen; there's little shade on a remote island. Take"),
+                         ["Pack reef-safe sunscreen;", "there's little shade on a remote island."])
+        # Too little to say alone, and only the first passage ends at a clause.
+        self.assertEqual(mod.SentenceStream().feed("Sure, here it is: the"), ["Sure, here it is:"])
+        self.assertEqual(mod.SentenceStream().feed("Well, yes, of"), [])
+        # A cut without punctuation still needs 28 characters before it.
+        phrase = mod.SentenceStream(first_phrase=True)
+        self.assertEqual(phrase.feed("Take the ferry from the downtown terminal across the harbour to"), [])
+        self.assertEqual(mod.FIRST_CLAUSE_MIN_CHARS, 16)
+        self.assertEqual(mod.FIRST_PHRASE_MIN_CHARS, 28)
+
     def test_text_that_may_continue_is_left_pending(self):
-        for text in ("I'll check the ferry", "Sure.", "Start from the car park at Mt.", "Here are the options: 1."):
+        for text in ("I'll check the ferry", "Sure.", "Start from the car park at Mt.", "The options: 1."):
             stream = self.pending(text)
             self.assertEqual(stream.take_complete(), "", text)
             self.assertEqual(stream.flush(), text)

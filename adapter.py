@@ -2940,6 +2940,10 @@ class LiveKitAdapter(BasePlatformAdapter):
             "Keep reasoning, tool invocations/results, context compression, token limits, "
             "and runtime status out of every spoken or written reply. "
             "Use tools silently and explain their useful findings in ordinary language. "
+            # This text sits beside the request, where "silently" would otherwise
+            # outweigh the standing instruction to say a lead-in before a lookup.
+            "The one exception: before the first lookup of a spoken request, say one short "
+            "sentence about what you are checking, in the same step as the tool calls. "
             + self._room_evidence()
             + self._mcp_identifier_context(identity)
         )

@@ -188,6 +188,9 @@ class AdapterContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("PERSONAL IDENTITY OVERRIDE", first.channel_prompt)
         self.assertNotIn("LiveKit meeting context", first.channel_prompt)
         self.assertIn("LiveKit meeting context: the current speaker is Zhuang", first._livekit_live_context)
+        # Beside the request, "silently" must not cancel the spoken lead-in before a lookup.
+        context = first._livekit_live_context
+        self.assertLess(context.index("Use tools silently"), context.index("The one exception: before the first lookup"))
         self.assertIn("Zhuang said hello", first._livekit_live_context)
         self.assertIn("Zhuang asked where next", second._livekit_live_context)
         self.assertNotIn("PERSONAL IDENTITY OVERRIDE", second._livekit_live_context)
