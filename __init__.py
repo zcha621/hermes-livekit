@@ -30,7 +30,7 @@ try:
     from .runtime_context import remember_session_context, session_context, set_request_context_ready
     from .speech_stream import (
         changed_request_parts, first_response_request, known_arguments_request, last_user_text,
-        live_context_request, request_parts,
+        live_context_request, request_parts, service_tier_request,
     )
 except ImportError:  # Direct-file test and legacy entry-point compatibility.
     from adapter import (  # noqa: E402
@@ -44,7 +44,7 @@ except ImportError:  # Direct-file test and legacy entry-point compatibility.
     from runtime_context import remember_session_context, session_context, set_request_context_ready
     from speech_stream import (
         changed_request_parts, first_response_request, known_arguments_request, last_user_text,
-        live_context_request, request_parts,
+        live_context_request, request_parts, service_tier_request,
     )
 
 logger = logging.getLogger("gateway.platforms.livekit")
@@ -212,6 +212,14 @@ def _voice_first_response_middleware(**kwargs):
         if lowered is not None:
             request = lowered
             reasons.append("livekit_voice_first_response_effort")
+        tier = getattr(adapter, "voice_service_tier", None)
+        faster = service_tier_request(
+            request, tier() if callable(tier) else "", provider=kwargs.get("provider"),
+            api_call_count=kwargs.get("api_call_count") or 0,
+        )
+        if faster is not None:
+            request = faster
+            reasons.append("livekit_voice_service_tier")
     if not reasons:
         return None
     return {"request": request, "reason": "+".join(reasons)}

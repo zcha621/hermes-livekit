@@ -160,6 +160,8 @@ DEFAULT_STANDALONE_WAKE_FOLLOWUP_SECONDS = 5.0
 # model (it resumes with the next sentence), never waits longer than this for
 # one passage, and a turn's sentence worker never outlives this bound.
 DEFAULT_FIRST_RESPONSE_EFFORT = "none"
+# Off: the provider's faster tier uses the account's allowance faster, which is the operator's choice.
+DEFAULT_VOICE_SERVICE_TIER = ""
 STREAM_REPLY_IDLE_SECONDS = 3.0
 # A closed sentence is spoken when the model writes no more text for this long:
 # it has moved on to a tool call, or the reply has ended.
@@ -1043,6 +1045,9 @@ class LiveKitAdapter(BasePlatformAdapter):
         # effort, which always applies once the turn uses any other tool.
         self._first_response_effort = str(
             reasoning_config.get("voice_turn", DEFAULT_FIRST_RESPONSE_EFFORT) or "").strip().lower()
+        # The provider's faster tier for the same calls; "" keeps the standard tier.
+        self._voice_service_tier = str(
+            reasoning_config.get("voice_service_tier", DEFAULT_VOICE_SERVICE_TIER) or "").strip().lower()
         self._silence_threshold_seconds = self._positive_float(
             audio_config.get("silence_threshold_seconds"),
             DEFAULT_SILENCE_THRESHOLD_SECONDS,
@@ -3371,6 +3376,9 @@ class LiveKitAdapter(BasePlatformAdapter):
 
     def first_response_effort(self) -> str:
         return self._first_response_effort
+
+    def voice_service_tier(self) -> str:
+        return self._voice_service_tier
 
     def _finish_tool_acknowledgement_turn(self) -> None:
         self._cancel_turn_ack_timer()

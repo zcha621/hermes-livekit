@@ -507,6 +507,31 @@ def live_context_request(request, context: str) -> Optional[dict]:
     return {**request, "messages": [{"role": "system", "content": context}, *messages]}
 
 
+VOICE_SERVICE_TIERS = ("priority",)
+
+
+def service_tier_request(request, tier: str, *, provider: str = "", api_call_count: int = 0) -> Optional[dict]:
+    """Ask for the provider's faster tier on a conversational model call of a voice turn.
+
+    Only on the ChatGPT Codex route: its backend serves the standard tier to
+    an account that does not have the faster one, so the request cannot fail
+    for it. The calls are those that ``first_response_request`` keeps light,
+    the first one and those that follow only lookups; a turn that does other
+    work with tools, and a request that already names a tier, stay as they
+    are. Returns the replacement request, or ``None`` to send it unchanged.
+    """
+    tier = str(tier or "").strip().lower()
+    if tier not in VOICE_SERVICE_TIERS or str(provider or "").strip().lower() != "openai-codex":
+        return None
+    if not isinstance(request, dict) or not isinstance(request.get("input"), list) or request.get("service_tier"):
+        return None
+    if int(api_call_count or 0) > 1:
+        used = turn_tool_names(request)
+        if not used or not all(is_lookup_tool(name) for name in used):
+            return None
+    return {**request, "service_tier": tier}
+
+
 def first_response_request(
     request: dict, *, api_call_count: int, effort: str, user_text: str = "", supported=None,
 ) -> Optional[dict]:

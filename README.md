@@ -119,6 +119,16 @@ through", "take your time", "step by step", "a detailed plan"). The effort is
 never raised. The log line `Streamed reply: first passage` marks the start of
 streamed synthesis.
 
+The same calls can ask for the provider's faster service tier: set
+`platforms.livekit.extra.reasoning.voice_service_tier` to `priority`. It is
+off by default and has not been measured, because that tier uses the
+account's allowance faster. It applies only to spoken turns on the
+`openai-codex` route, whose backend serves the standard tier to an account
+without the faster one; typed chat and turns that do other work with tools
+keep the standard tier. In January 2027 the model's first words took a
+median of 1.2 seconds on the standard tier (2.1 seconds when it opened with
+a lead-in before lookups), the largest part of the reply delay that is left.
+
 Hermes hides plugin tools behind its tool bridge and sends the model to
 `tool_describe` before each of them, which costs a model round trip. The
 same middleware adds the arguments of `search_destination_knowledge` to the

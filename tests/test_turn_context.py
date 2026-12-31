@@ -151,6 +151,34 @@ class MiddlewareContextTests(unittest.TestCase):
         self.assertEqual(speech_stream.request_parts(None), [])
         self.assertEqual(speech_stream.changed_request_parts(parts, parts + [("input item 2", "x", "y")]), [])
 
+    def test_a_spoken_turn_may_ask_for_the_faster_tier_on_its_conversational_calls(self):
+        ask = speech_stream.service_tier_request
+        opening = {"input": [user("Where next?")]}
+        self.assertEqual(ask(opening, "priority", provider="openai-codex", api_call_count=1)["service_tier"], "priority")
+        self.assertNotIn("service_tier", opening)
+        looked_up = {"input": [user("Where next?"), {"type": "function_call", "name": "web_search", "arguments": "{}"},
+                               {"type": "function_call_output", "output": "found"}]}
+        self.assertIsNotNone(ask(looked_up, "priority", provider="openai-codex", api_call_count=2))
+        worked = {"input": [user("Plan it"), {"type": "function_call", "name": "execute_code", "arguments": "{}"},
+                            {"type": "function_call_output", "output": "done"}]}
+        self.assertIsNone(ask(worked, "priority", provider="openai-codex", api_call_count=2))
+        # Off, unknown tiers, other providers and formats, and a tier that is already set.
+        self.assertIsNone(ask(opening, "", provider="openai-codex", api_call_count=1))
+        self.assertIsNone(ask(opening, "turbo", provider="openai-codex", api_call_count=1))
+        self.assertIsNone(ask(opening, "priority", provider="custom", api_call_count=1))
+        self.assertIsNone(ask({"messages": [user("Hi")]}, "priority", provider="openai-codex", api_call_count=1))
+        self.assertIsNone(ask({**opening, "service_tier": "flex"}, "priority", provider="openai-codex", api_call_count=1))
+
+        spoken = SimpleNamespace(text="Where next?", _livekit_text_only=False)
+        typed = SimpleNamespace(text="Where next?", _livekit_text_only=True)
+        adapter = SimpleNamespace(first_response_effort=lambda: "", voice_service_tier=lambda: "priority")
+        result = self.call(adapter, spoken, opening, session_id="s20", api_call_count=1, provider="openai-codex")
+        self.assertEqual(result["request"]["service_tier"], "priority")
+        self.assertIn("livekit_voice_service_tier", result["reason"])
+        self.assertIsNone(self.call(adapter, typed, opening, session_id="s21", api_call_count=1, provider="openai-codex"))
+        quiet = SimpleNamespace(first_response_effort=lambda: "", voice_service_tier=lambda: "")
+        self.assertIsNone(self.call(quiet, spoken, opening, session_id="s22", api_call_count=1, provider="openai-codex"))
+
     def test_the_room_chooses_the_context_from_the_newest_user_message(self):
         seen = []
         adapter = SimpleNamespace(first_response_effort=lambda: "",
