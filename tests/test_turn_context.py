@@ -107,6 +107,43 @@ class MiddlewareContextTests(unittest.TestCase):
         self.assertIsNone(plugin._voice_first_response_middleware(
             platform="discord", request={"input": [user("Where next?")]}, session_id="s1"))
 
+    def test_the_log_names_the_part_of_a_request_that_stopped_repeating(self):
+        plugin._REQUEST_PARTS.clear()
+        self.addCleanup(plugin._REQUEST_PARTS.clear)
+        turn = SimpleNamespace(text="Where next?", _livekit_text_only=True)
+        adapter = SimpleNamespace(first_response_effort=lambda: "")
+        tools = [{"type": "function", "name": "search", "description": "Search."}]
+
+        def send(instructions, items, session="s9"):
+            self.call(adapter, turn, {"instructions": instructions, "tools": tools, "input": items},
+                      session_id=session, api_call_count=1)
+
+        with self.assertNoLogs("gateway.platforms.livekit", level="INFO"):
+            send("You are Sarah.\n\nIt is 10:00.", [user("Where next?")])
+            # A request that only grows repeats the one before it.
+            send("You are Sarah.\n\nIt is 10:00.", [user("Where next?"), user("And then?")])
+            send("Another conversation.", [user("Hello")], session="s10")
+        with self.assertLogs("gateway.platforms.livekit", level="INFO") as logs:
+            send("You are Sarah.\n\nIt is 10:01.", [user("Where next?"), user("And then?"), user("More?")])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("instructions paragraph 2 (2 of 6 parts): 'It is 10:01.'", logs.output[0])
+        self.assertNotIn("tool", logs.output[0])
+
+    def test_request_parts_follow_the_request(self):
+        parts = speech_stream.request_parts({
+            "instructions": "One.\n\nTwo.", "tools": [{"name": "search"}, {"function": {"name": "walk"}}],
+            "input": [user("Hi")]})
+        self.assertEqual([name for name, _, _ in parts],
+                         ["instructions paragraph 1", "instructions paragraph 2", "tool search", "tool walk", "input item 1"])
+        moved = speech_stream.request_parts({"instructions": "One.\n\nTwo.", "tools": [{"name": "walk"}, {"name": "search"}],
+                                             "input": [user("Hello"), user("Hi")]})
+        self.assertEqual(speech_stream.changed_request_parts(parts, moved), [
+            "tool walk (3 of 6 parts, was 'tool search'): '{\"name\": \"walk\"}'",
+            "input item 1 (5 of 6 parts): " + repr(parts and moved[4][2]),
+        ])
+        self.assertEqual(speech_stream.request_parts(None), [])
+        self.assertEqual(speech_stream.changed_request_parts(parts, parts + [("input item 2", "x", "y")]), [])
+
     def test_the_room_chooses_the_context_from_the_newest_user_message(self):
         seen = []
         adapter = SimpleNamespace(first_response_effort=lambda: "",

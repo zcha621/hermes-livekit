@@ -29,7 +29,8 @@ try:
     )
     from .runtime_context import remember_session_context, session_context, set_request_context_ready
     from .speech_stream import (
-        first_response_request, known_arguments_request, last_user_text, live_context_request,
+        changed_request_parts, first_response_request, known_arguments_request, last_user_text,
+        live_context_request, request_parts,
     )
 except ImportError:  # Direct-file test and legacy entry-point compatibility.
     from adapter import (  # noqa: E402
@@ -42,7 +43,8 @@ except ImportError:  # Direct-file test and legacy entry-point compatibility.
     )
     from runtime_context import remember_session_context, session_context, set_request_context_ready
     from speech_stream import (
-        first_response_request, known_arguments_request, last_user_text, live_context_request,
+        changed_request_parts, first_response_request, known_arguments_request, last_user_text,
+        live_context_request, request_parts,
     )
 
 logger = logging.getLogger("gateway.platforms.livekit")
@@ -136,6 +138,36 @@ def _turn_live_context(adapter, turn, request, session_id) -> str:
     return context
 
 
+# The parts of the last model request of each recent conversation.
+_REQUEST_PARTS: dict[str, list] = {}
+_REQUEST_PARTS_KEPT = 16
+
+
+def _note_request_prefix(session_id, request) -> None:
+    """Log where a conversation's request stopped repeating the one before it.
+
+    The provider bills and computes a repeated start of a request at a
+    fraction of the cost, so a part that changes early in the prompt makes
+    every turn slower. The log names that part; it is silent while requests
+    only grow.
+    """
+    session_id = str(session_id or "")
+    if not session_id:
+        return
+    try:
+        parts = request_parts(request)
+        before = _REQUEST_PARTS.pop(session_id, None)
+        _REQUEST_PARTS[session_id] = parts
+        while len(_REQUEST_PARTS) > _REQUEST_PARTS_KEPT:
+            _REQUEST_PARTS.pop(next(iter(_REQUEST_PARTS)))
+        changes = changed_request_parts(before, parts) if before else []
+    except Exception:
+        logger.debug("LiveKit request comparison failed", exc_info=True)
+        return
+    if changes:
+        logger.info("[Livekit] Model request stopped repeating the previous one at %s", "; ".join(changes))
+
+
 def _voice_first_response_middleware(**kwargs):
     """Shorten the model's part of a LiveKit turn.
 
@@ -159,6 +191,7 @@ def _voice_first_response_middleware(**kwargs):
         request = placed
         reasons.append("livekit_live_context")
     if adapter is None or turn is None:
+        _note_request_prefix(kwargs.get("session_id"), request)
         return {"request": request, "reason": "+".join(reasons)} if reasons else None
     described = known_arguments_request(request, KNOWN_TOOL_ARGUMENTS)
     if described is not None:
@@ -175,6 +208,7 @@ def _voice_first_response_middleware(**kwargs):
         if lowered is not None:
             request = lowered
             reasons.append("livekit_voice_first_response_effort")
+    _note_request_prefix(kwargs.get("session_id"), request)
     if not reasons:
         return None
     return {"request": request, "reason": "+".join(reasons)}

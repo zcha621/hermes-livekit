@@ -10,6 +10,7 @@ Pure text logic only: no LiveKit, Hermes, audio or network imports.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Optional
@@ -393,6 +394,64 @@ def last_user_text(request) -> str:
             if index is not None:
                 return _message_text(items[index])
     return ""
+
+
+def request_parts(request) -> list[tuple[str, str, str]]:
+    """Name, digest and opening words of each part of a model request.
+
+    A provider reuses its work on the start of a request only as far as that
+    start repeats the request before it. Comparing two of these lists shows
+    which part of a conversation's prompt stopped repeating.
+    """
+    parts: list[tuple[str, str, str]] = []
+
+    def add(name: str, value) -> None:
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+        digest = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:12]
+        parts.append((name, digest, " ".join(text.split())[:48]))
+
+    if not isinstance(request, dict):
+        return parts
+    for key in ("instructions", "system"):
+        prompt = request.get(key)
+        if isinstance(prompt, str):
+            for number, paragraph in enumerate(prompt.split("\n\n"), 1):
+                add(f"{key} paragraph {number}", paragraph)
+        elif prompt:
+            add(key, prompt)
+    tools = request.get("tools")
+    for number, tool in enumerate(tools if isinstance(tools, list) else (), 1):
+        function = tool.get("function") if isinstance(tool, dict) else None
+        name = (tool.get("name") if isinstance(tool, dict) else None) or (
+            function.get("name") if isinstance(function, dict) else None) or number
+        add(f"tool {name}", tool)
+    for key in ("input", "messages"):
+        items = request.get(key)
+        for number, item in enumerate(items if isinstance(items, list) else (), 1):
+            add(f"{key} item {number}", item)
+    return parts
+
+
+def changed_request_parts(before, after, limit: int = 4) -> list[str]:
+    """Describe the parts of a request that differ from the request before it.
+
+    Parts that the newer request only adds at its end are not changes. Tools
+    are compared by name, since their order is part of the request.
+    """
+    changes: list[str] = []
+    kinds: set[str] = set()
+    for position, (old, new) in enumerate(zip(before, after)):
+        if old[:2] == new[:2]:
+            continue
+        kind = new[0].split(" ")[0]
+        if kind in kinds:
+            continue
+        kinds.add(kind)
+        was = f", was {old[0]!r}" if old[0] != new[0] else ""
+        changes.append(f"{new[0]} ({position + 1} of {len(after)} parts{was}): {new[2]!r}")
+        if len(changes) >= limit:
+            break
+    return changes
 
 
 def live_context_request(request, context: str) -> Optional[dict]:
