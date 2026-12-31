@@ -258,6 +258,47 @@ class KnownToolArgumentsTests(unittest.TestCase):
         self.assertIsNone(mod.known_arguments_request(None, self.KNOWN))
 
 
+class PhraseOpeningTests(unittest.TestCase):
+    LONG = "Try the easy waterfront stroll from the Ferry Building through the Viaduct Harbour to Wynyard Quarter."
+
+    def stream(self, text, size=5, **options):
+        stream, out = mod.SentenceStream(**options), []
+        for start in range(0, len(text), size):
+            out.extend(stream.feed(text[start:start + size]))
+        return out, stream.flush()
+
+    def test_a_long_opening_without_a_pause_is_cut_at_a_phrase(self):
+        self.assertEqual(self.stream(self.LONG, first_phrase=True), (
+            ["Try the easy waterfront stroll"],
+            "from the Ferry Building through the Viaduct Harbour to Wynyard Quarter."))
+        # Only when asked, and only for the opening of a reply.
+        self.assertEqual(self.stream(self.LONG), ([], self.LONG))
+        later = "Here is my idea. " + self.LONG
+        self.assertEqual(self.stream(later, first_phrase=True), (["Here is my idea."], self.LONG))
+
+    def test_the_opening_phrase_goes_out_before_the_sentence_ends(self):
+        stream = mod.SentenceStream(first_phrase=True)
+        self.assertEqual(stream.feed("Try the easy waterfront stroll from the Ferry "), [])
+        self.assertEqual(stream.feed("Building through"), ["Try the easy waterfront stroll"])
+
+    def test_short_sentences_and_short_remainders_stay_whole(self):
+        for text in (
+            "Wellington is the capital city of New Zealand.",
+            "The museum is a short walk from the wharf.",          # little follows the cut
+            "I would start at the Auckland Art Gallery with a coffee, then wander down to the harbour.",
+            "Walk from the Ferry Building through the Viaduct Harbour to Wynyard Quarter.",  # opening too short
+        ):
+            sentences, tail = self.stream(text + " More follows here.", first_phrase=True)
+            self.assertNotIn(sentences[0], ("Wellington is the capital city", "The museum is a short walk",
+                                            "I would start at the Auckland Art Gallery", "Walk"), text)
+        self.assertEqual(self.stream("The museum is a short walk from the wharf. Next.", first_phrase=True)[0],
+                         ["The museum is a short walk from the wharf."])
+        # A clause mark that comes first still wins.
+        self.assertEqual(
+            self.stream("If the rain holds off this afternoon, walk along the waterfront to Silo Park.",
+                        first_phrase=True)[0][0], "If the rain holds off this afternoon,")
+
+
 class CompleteSentenceTests(unittest.TestCase):
     def pending(self, text):
         stream = mod.SentenceStream()

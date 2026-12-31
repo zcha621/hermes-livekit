@@ -160,6 +160,10 @@ STREAM_REPLY_IDLE_SECONDS = 3.0
 # it has moved on to a tool call, or the reply has ended.
 STREAM_REPLY_SETTLE_SECONDS = 0.35
 STREAM_PASSAGE_MIN_LIMIT = 120
+# A synthesizer that needs at least this long for a sentence of ordinary length is
+# slow: replies then open with a shorter phrase when the sentence has no pause.
+SLOW_SYNTHESIS_SECONDS = 1.0
+SLOW_SYNTHESIS_REFERENCE_CHARS = 80
 # Transcription of an open-microphone utterance starts after this much silence,
 # before the silence threshold confirms that the speaker has finished.
 EARLY_TRANSCRIPT_SILENCE_SECONDS = 0.3
@@ -561,7 +565,7 @@ class _ReplyStream:
         self.generation = worker._speech_generation
         self.created = time.monotonic()
         self.iteration: Any = None
-        self.splitter = SentenceStream()
+        self.splitter = self._splitter()
         self.muted = False                       # this model response continues in the final path
         self.sentences: list[tuple[Any, str]] = []   # complete, not yet synthesized
         self.spoken: Dict[Any, list[str]] = {}       # committed to synthesis, per model response
@@ -585,6 +589,9 @@ class _ReplyStream:
         self.synthesis: Optional[asyncio.Task] = None
         self.player: Optional[asyncio.Task] = None
 
+    def _splitter(self) -> SentenceStream:
+        return SentenceStream(first_phrase=self.worker.slow_synthesis())
+
     # -- intake -----------------------------------------------------------
 
     def add(self, iteration: Any, delta: str) -> None:
@@ -597,7 +604,7 @@ class _ReplyStream:
             return
         if iteration != self.iteration:
             self.iteration = iteration
-            self.splitter = SentenceStream()
+            self.splitter = self._splitter()
             self.muted = False
         self.hold = False
         if self.muted:
@@ -646,12 +653,12 @@ class _ReplyStream:
         """Leave the rest of this model response to the final path."""
         if iteration != self.iteration:
             self.iteration = iteration
-            self.splitter = SentenceStream()
+            self.splitter = self._splitter()
         self.muted = True
 
     def pause(self) -> None:
         """A tool is starting; an unfinished sentence arrives as an interim message."""
-        self.splitter = SentenceStream()
+        self.splitter = self._splitter()
         self.hold = True
 
     def unspoken(self, text: str) -> Optional[str]:
@@ -700,10 +707,13 @@ class _ReplyStream:
                                 worker.name, len(text), (time.monotonic() - self.created) * 1000)
                 self.spoken.setdefault(iteration, []).append(text)
                 self.busy = True
+                started = time.monotonic()
                 try:
                     pcm = await asyncio.to_thread(worker._synthesize_continuation, text)
                 finally:
                     self.busy = False
+                if pcm:
+                    worker.note_synthesis(len(text), time.monotonic() - started)
                 if self.stopped:
                     return
                 if not pcm:
@@ -905,6 +915,9 @@ class LiveKitAdapter(BasePlatformAdapter):
         self._overlap_speech = self._config_bool(audio_config.get("overlap_speech"), True)
         # Speak each sentence as the model finishes writing it.
         self._stream_speech = self._config_bool(audio_config.get("stream_speech"), True)
+        # Open a streamed reply with a phrase while synthesis is measured to be slow.
+        self._phrase_openings = self._config_bool(audio_config.get("phrase_openings"), True)
+        self._synthesis_char_seconds: Optional[float] = None
         reasoning_config = extra.get("reasoning") if isinstance(extra.get("reasoning"), dict) else {}
         # Reasoning effort of a voice turn's conversational model calls: the
         # first one and those that follow only lookups. "" keeps the configured
@@ -3181,6 +3194,18 @@ class LiveKitAdapter(BasePlatformAdapter):
         reply = getattr(turn, "_livekit_reply_stream", None)
         if reply is not None and loop is not None and loop.is_running():
             loop.call_soon_threadsafe(reply.pause)
+
+    def note_synthesis(self, chars: int, seconds: float) -> None:
+        """Record how long a streamed passage took to synthesize."""
+        rate = max(0.0, float(seconds)) / max(1, int(chars))
+        previous = self._synthesis_char_seconds
+        self._synthesis_char_seconds = rate if previous is None else (previous + rate) / 2
+
+    def slow_synthesis(self) -> bool:
+        """Whether recent synthesis was slow enough to open replies with a phrase."""
+        rate = self._synthesis_char_seconds
+        return bool(self._phrase_openings and rate is not None
+                    and rate * SLOW_SYNTHESIS_REFERENCE_CHARS >= SLOW_SYNTHESIS_SECONDS)
 
     def first_response_effort(self) -> str:
         return self._first_response_effort

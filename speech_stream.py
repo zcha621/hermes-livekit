@@ -17,6 +17,8 @@ from typing import Optional
 # The first passage decides how soon the traveller hears anything, so it may
 # end at a clause; later passages always end at a sentence.
 FIRST_CLAUSE_MIN_CHARS = 28
+# An opening phrase is cut off only from a sentence that runs on at least this far.
+FIRST_PHRASE_TAIL_CHARS = 24
 SENTENCE_MIN_CHARS = 12
 CHUNK_MAX_CHARS = 260
 # Letters and digits that identify the end of spoken text inside a changed final reply.
@@ -32,6 +34,12 @@ _SENTENCE_END_RE = re.compile(r"[.!?…]+[\"'”’)\]]*(\s+)(?=\S)")
 # between digits it is a range ("10–12") and never a break.
 _CLAUSE_END_RE = re.compile(r"(?:[,;:](?=\s)|(?<!\d)[—–]|[—–](?!\d))(\s*)(?=\S)")
 _LINE_END_RE = re.compile(r"[ \t]*\n\s*(?=\S)")
+# Words that open a new phrase, where a speaker may pause briefly mid-sentence.
+# Words that usually complete the phrase before them ("of", "to", "and") are left out.
+_PHRASE_START_RE = re.compile(
+    r"(?<=\w)(\s+)(?=(?:from|through|with|near|along|across|between|towards?|because|while|where|which"
+    r"|although|until)\s+\S)", re.I)
+_ANY_END_RE = re.compile(r"[.!?…,;:—–\n]")
 _SENTENCE_CLOSED_RE = re.compile(r"[.!?…]+[\"'”’)\]]*$")
 # Material the final-reply sanitizer handles with whole-text rules. Seeing any
 # of it stops streaming for the reply; the complete text is spoken afterwards.
@@ -66,9 +74,12 @@ def is_unsafe(text: str) -> bool:
 class SentenceStream:
     """Turn text deltas into complete sentences as soon as each one ends."""
 
-    def __init__(self, *, first_clause: bool = True) -> None:
+    def __init__(self, *, first_clause: bool = True, first_phrase: bool = False) -> None:
         self._pending = ""
         self._first = first_clause
+        # Also end the opening at a phrase when the sentence has no earlier pause:
+        # for a slow synthesizer, which takes as long as the passage is.
+        self._phrase = first_phrase
 
     def feed(self, delta: str) -> list[str]:
         self._pending = (self._pending + str(delta or "")).lstrip()
@@ -124,6 +135,17 @@ class SentenceStream:
                 if len(text[:match.start()].strip()) >= FIRST_CLAUSE_MIN_CHARS:
                     candidates.append((match.start(1), match.end()))
                     break
+        if self._first and self._phrase:
+            for match in _PHRASE_START_RE.finditer(text):
+                if len(text[:match.start()].strip()) < FIRST_CLAUSE_MIN_CHARS:
+                    continue
+                # Both halves must be worth saying: the sentence continues a good way
+                # past the cut before its next pause.
+                rest = text[match.end():]
+                pause = _ANY_END_RE.search(rest)
+                if (pause.start() if pause else len(rest)) >= FIRST_PHRASE_TAIL_CHARS:
+                    candidates.append((match.start(1), match.end()))
+                break
         return min(candidates) if candidates else None
 
 

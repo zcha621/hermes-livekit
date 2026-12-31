@@ -79,6 +79,15 @@ same text as an interim update. Typed turns, other speech providers and map
 reminders are not streamed. An interruption, push-to-talk or a newer turn
 stops streamed speech, and the rest of that reply stays unspoken. To turn
 streaming off, set `platforms.livekit.extra.audio.stream_speech` to `false`.
+
+Kokoro on a CPU needs about as long as a passage is, so the first passage
+decides when the agent starts to speak. While the measured synthesis time is
+slow (a second or more for an 80-character sentence), a reply whose opening
+sentence runs on without a comma or dash starts with its first phrase: the
+cut falls before a word such as "from", "through", "with" or "which", after
+at least 28 characters and with at least 24 more before the next pause. A
+fast synthesizer keeps sentences whole.
+`platforms.livekit.extra.audio.phrase_openings: false` turns this off.
 Registering the stream hook makes Hermes request streamed model responses on
 every platform of this gateway.
 

@@ -97,6 +97,25 @@ class ReplyStreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.worker._last_spoken_source, "")
         self.assertFalse(self.worker._is_playing)
 
+    async def test_slow_synthesis_opens_the_next_reply_with_a_phrase(self):
+        worker = self.worker
+        self.assertFalse(worker.slow_synthesis())             # nothing measured yet
+        worker.note_synthesis(100, 0.2)
+        self.assertFalse(worker.slow_synthesis())             # a fast synthesizer keeps sentences whole
+        worker.note_synthesis(50, 1.3)
+        worker.note_synthesis(100, 2.2)
+        self.assertTrue(worker.slow_synthesis())
+        long = "Try the easy waterfront stroll from the Ferry Building through the Viaduct Harbour to Wynyard Quarter."
+        with patch.object(worker, "note_synthesis"):
+            self.feed(long + " " + S2)
+            await self.spoken(1)
+            self.assertEqual(self.synthesized[0], "Try the easy waterfront stroll")
+            await self.finish(long + " " + S2)
+            await self.quiet()
+        self.assertEqual(" ".join(self.transcripts()), long + " " + S2)
+        worker._phrase_openings = False
+        self.assertFalse(worker.slow_synthesis())
+
     async def test_passages_arriving_together_share_one_speaking_session(self):
         release = asyncio.Event()
         async def hold(frame):
