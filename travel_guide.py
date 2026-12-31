@@ -166,7 +166,12 @@ def guide_prompt(window, remarks, *, voice, owner):
         # Speech starts as soon as the first sentence is written, so a short opening is heard sooner.
         advice += ("Speak in one or two short sentences unless asked for detail. Open with the answer "
                    "itself in a brief first sentence. Skip lists, filler, "
-                   "raw coordinates and URLs. Put supporting links in chat. ")
+                   "raw coordinates and URLs. Put supporting links in chat. "
+                   # The speaker hears nothing while tools run, and each extra model step adds seconds.
+                   "If a tool is needed before you can answer, say one short sentence about what you are "
+                   "checking in the same step as the tool call. Make the lookups you need together in one "
+                   "step. Load a skill only to plan or change an itinerary, not to answer a question or "
+                   "suggest a place. ")
     if owner:
         advice += (
             "The speaker is the owner. Use today's confirmed schedule and fresh fix when available. "

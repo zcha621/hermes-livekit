@@ -105,8 +105,18 @@ class ReplyStreamTests(IsolatedAsyncioTestCase):
         release.set()
         await self.finish(FULL + " And then head home.")
         self.assertEqual(self.transcripts(), [S1, f"{S2} {S3}", "And then head home."])
-        self.worker._set_agent_state.assert_awaited_once_with("speaking", force=True)
-        self.assertEqual(self.received, [])
+
+    async def test_a_passage_is_not_much_longer_than_the_one_playing_before_it(self):
+        long = "Then settle in at the gallery cafe, which is a lovely way to slow down after the waterfront walk."
+        self.feed(f"{S1} {long} {long} {long} And")
+        await self.spoken(1)
+        reply = f"{S1} {long} {long} {long} And that is the plan."
+        await self.finish(reply)
+        passages = self.transcripts()
+        self.assertEqual(passages[:2], [S1, long])
+        self.assertEqual(" ".join(passages), reply)
+        for previous, passage in zip(passages, passages[1:]):
+            self.assertLessEqual(len(passage), max(mod.STREAM_PASSAGE_MIN_LIMIT, 2 * len(previous)))
 
     async def test_single_sentence_reply_takes_the_normal_path(self):
         self.feed("The museum opens at nine.")

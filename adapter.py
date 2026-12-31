@@ -156,6 +156,7 @@ DEFAULT_STANDALONE_WAKE_FOLLOWUP_SECONDS = 5.0
 # one passage, and a turn's sentence worker never outlives this bound.
 DEFAULT_FIRST_RESPONSE_EFFORT = "low"
 STREAM_REPLY_IDLE_SECONDS = 3.0
+STREAM_PASSAGE_MIN_LIMIT = 120
 STREAM_REPLY_PASSAGE_SECONDS = 30.0
 STREAM_REPLY_MAX_SECONDS = 180.0
 POLL_INTERVAL = 0.2               # silence check interval when active
@@ -557,6 +558,7 @@ class _ReplyStream:
         self.sentences: list[tuple[Any, str]] = []   # complete, not yet synthesized
         self.spoken: Dict[Any, list[str]] = {}       # committed to synthesis, per model response
         self.played: Dict[Any, list[str]] = {}       # reached the room, per model response
+        self.passage_chars = 0     # length of the passage last sent to synthesis
         self.ready: asyncio.Queue = asyncio.Queue()
         self.wake = asyncio.Event()
         self.busy = False
@@ -645,11 +647,14 @@ class _ReplyStream:
                 if self.stopped:
                     return
                 iteration, text = self.sentences.pop(0)
-                # The first passage goes out alone; later ones take every sentence
-                # that completed while the synthesizer was busy.
+                # The first passage goes out alone; later ones take the sentences that
+                # completed while the synthesizer was busy. A passage may be about twice
+                # as long as the one before it: synthesis then finishes while that one plays.
+                limit = min(CHUNK_MAX_CHARS, max(STREAM_PASSAGE_MIN_LIMIT, 2 * self.passage_chars))
                 while (self.spoken and self.sentences and self.sentences[0][0] == iteration
-                       and len(text) + 1 + len(self.sentences[0][1]) <= CHUNK_MAX_CHARS):
+                       and len(text) + 1 + len(self.sentences[0][1]) <= limit):
                     text += " " + self.sentences.pop(0)[1]
+                self.passage_chars = len(text)
                 if not self.spoken:
                     worker._tool_ack_pending = False
                     worker._conversation_update_seen = True
@@ -769,7 +774,8 @@ class _ReplyStream:
             await self.close()
             return remaining_after(script, " ".join(self.played.get(matched, []))) or True
         worker._finish_tool_acknowledgement_turn()
-        self.sentences = [(matched, passage) for passage in split_passages(rest)]
+        self.sentences = [(matched, passage)
+                          for passage in split_passages(rest, limit=STREAM_PASSAGE_MIN_LIMIT)]
         self.source_text = source_text
         self.final = True
         self.hold = False

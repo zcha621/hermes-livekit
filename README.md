@@ -60,8 +60,10 @@ writing it. The plugin's `on_stream_delta` hook passes model text to the
 room's adapter, which cuts it into sentences (`speech_stream.py`), synthesizes
 each completed sentence in the turn's profile and plays the passages in one
 speaking session. The first passage may end at a clause break so that speech
-starts sooner; later passages take every sentence that completed while the
-synthesizer was busy. Each passage is logged as agent speech when it starts.
+starts sooner; later passages take the sentences that completed while the
+synthesizer was busy, up to about twice the length of the passage before
+(at least 120 characters), so that synthesis finishes while that passage
+plays. Each passage is logged as agent speech when it starts.
 
 The final response stays authoritative. When Hermes delivers it, the adapter
 compares it with the sentences already committed to speech and speaks only
@@ -91,11 +93,13 @@ through", "take your time", "step by step", "a detailed plan"). The effort is
 never raised. The log line `Streamed reply: first passage` marks the start of
 streamed synthesis.
 
-The platform hint asks the model to say one short sentence about what it is
-checking before the first lookup of a spoken turn, to make independent
-lookups in one step and to call `search_destination_knowledge` without first
-describing it. Hermes delivers that sentence as an interim update, so the
-speaker hears a reply while the lookups run.
+The platform hint and the per-turn voice guidance ask the model to say one
+short sentence about what it is checking in the same step as its first tool
+call, to make its lookups together in one step, to call
+`search_destination_knowledge` without first describing it, and to load a
+skill only for itinerary work. Hermes delivers the sentence as an interim
+update, so the speaker hears a reply while the lookups run. These are
+requests to the model: it does not always follow them.
 
 The adapter logs STT queue and decode time, context preparation time and
 voice input to first audio frame in milliseconds. The last measure starts
